@@ -186,6 +186,7 @@ class FindExeClass:
             "drop_privs",
             env="EDENFS_DROP_PRIVS",
             buck_path="eden/fs/fuse/privhelper/test/drop_privs",
+            cmake_path="eden/fs/privhelper/test/drop_privs",
         )
 
     @cached_property

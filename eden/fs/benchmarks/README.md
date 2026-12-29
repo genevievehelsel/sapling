@@ -4,6 +4,12 @@ This directory contains benchmarks of EdenFS through its filesystem and Thrift
 APIs. Several of these benchmarks allow comparison of EdenFS's performance to
 native filesystems.
 
+## Git and EdenFS on Chromium
+
+The [Chromium harness](chromium/README.md) compares checkout time, disk use,
+status with Watchman, switching commits and a first Linux build. It saves
+raw samples and a Markdown report for each run.
+
 ## Concurrent reads of many small files
 
 `eden debug bench fs-io --file-list` opens, reads and closes every path in a

@@ -1,0 +1,214 @@
+# This software may be used and distributed according to the terms of the
+# GNU General Public License version 2.
+
+"""Render benchmark JSON without needing a checkout or a running daemon."""
+
+import math
+from statistics import median
+
+
+def p95(samples):
+    return sorted(samples)[math.ceil(len(samples) * 0.95) - 1]
+
+
+def seconds(ms):
+    return f"{ms / 1000:.2f} s"
+
+
+def size(n):
+    return f"{n / 2**30:.2f} GiB" if n >= 2**30 else f"{n / 2**20:.2f} MiB"
+
+
+def table(columns, rows):
+    return "\n".join(
+        [
+            "| " + " | ".join(columns) + " |",
+            "|---|" + "---:|" * (len(columns) - 1),
+            *("| " + " | ".join(map(str, row)) + " |" for row in rows),
+        ]
+    )
+
+
+def available(row):
+    return (
+        ", ".join(path.lstrip(":") for path, ok in row.get("offline", {}).items() if ok)
+        or "Neither"
+    )
+
+
+def checkout(data, pair):
+    if data["case"] in ("depth", "full", "bootstrap"):
+        return table(
+            ["Client", "Checkout", "Disk", "Offline probes"],
+            [
+                (
+                    name,
+                    seconds(sum(r.get(k, 0) for k in ("fetch", "checkout", "clone"))),
+                    size(r["bytes"]),
+                    available(r),
+                )
+                for name, r in pair
+            ],
+        )
+    times = []
+    for name, r in pair:
+        fetch = r["fetch"] + r.get("trees", 0)
+        total = fetch + r["checkout"] + r.get("prefetch", 0)
+        times.append(
+            (
+                name,
+                seconds(total),
+                seconds(fetch),
+                seconds(r["checkout"]),
+                seconds(r["prefetch"]) if "prefetch" in r else "Included",
+            )
+        )
+    return table(
+        ["Client", "Total", "Metadata", "Checkout or mount", "Prefetch"], times
+    )
+
+
+TITLES = {
+    "depth": "Clone at depth one",
+    "full": "Clone with history",
+    "paths": "Selected paths at depth one",
+    "cone": "Selected directories at depth one",
+    "history": "Selected paths with history",
+    "switch": "Switch commits",
+    "bootstrap": "Git bootstrap from the Google mirror",
+    "build": "First build of base_unittests",
+}
+
+
+def render(results):
+    sections = ["# Git and EdenFS on Chromium"]
+    for data in results:
+        case = data["case"]
+        pair = [("Git", data["git"]), ("EdenFS", data["eden"])]
+        sections.append(f"## {TITLES[case]}")
+        sections.append(f"Chromium `{data['revision']}`")
+        if case == "switch":
+            sections.append(
+                f"Each median covers {2 * data['rounds']} switches, excluding the initial round trip."
+            )
+            sections.extend(switch_tables(data))
+            continue
+        if case == "build":
+            sections.append(
+                table(
+                    ["Client", "First build"],
+                    [(name, seconds(row["build"])) for name, row in pair],
+                )
+            )
+            sections.append(
+                f"Verified {data['outputs']:,} outputs and {data['tests']:,} test names."
+            )
+            sections.append(f"Matching SHA-256 `{data['sha256']}`")
+            continue
+        if "paths" in data:
+            sections.append(
+                f"{data['paths']:,} paths, {data['blobs']:,} distinct Git blobs."
+            )
+        sections.append(checkout(data, pair[:1] if case == "bootstrap" else pair))
+        if case == "bootstrap":
+            row = data["git"]
+            sections.append(
+                f"Mirror setup took {seconds(row['mirror'])}. "
+                f"The cache accounts for {size(row['cache_bytes'])} of the total."
+            )
+            continue
+        if "staged" in data:
+            sections.append(
+                "Status includes hook outputs and dependency directories."
+                if data["staged"]
+                else "Status uses a fresh checkout without hooks."
+            )
+        for phase in ("clean", "dirty"):
+            if phase not in data["git"]:
+                continue
+            label = "clean" if phase == "clean" else "one untracked file"
+            sections.append(f"### Status, {label} ({data['rounds'] * 2} warm checks)")
+            if case == "cone":
+                r = data["git"]
+                sections.append(
+                    f"Git median with sparse index {seconds(median(r['sparse_index']))}. "
+                    f"Converting to a full index took {seconds(r['convert'])}. "
+                    "Warm samples use the full index."
+                )
+            rows = []
+            for name, row in pair:
+                values = row[phase]
+                stats = [row[phase + "_first"], median(values), p95(values)]
+                if phase == "clean":
+                    stats.insert(0, row["watch"])
+                rows.append([name, *(f"{ms:.1f} ms" for ms in stats)])
+            columns = ["Client"] + (["Watch"] if phase == "clean" else [])
+            sections.append(table(columns + ["First", "Median", "p95"], rows))
+    return "\n\n".join(sections) + "\n"
+
+
+def switch_tables(data):
+    sections = []
+    for change in data["switches"]:
+        suffix = " after loading the working set" if change["active"] else ""
+        unit = "commit" if change["distance"] == 1 else "commits"
+        sections.append(
+            f"### {change['distance']:,} {unit}, {change['changed']:,} changed paths{suffix}"
+        )
+        rows = []
+        medians = {}
+        for key, name in (("git", "Git"), ("eden", "EdenFS")):
+            first = change[key][0]
+            warm = [r["switch"] for r in change[key] if r["round"]]
+            medians[key] = median(warm)
+            stats = [
+                medians[key],
+                p95(warm),
+                first["switch"],
+                first["switch"] + first["read"],
+            ]
+            rows.append(
+                [
+                    name,
+                    *(f"{s:.1f} ms" for s in stats),
+                    f"{first['read']:.3f} ms",
+                    "yes" if first["present"] else "no",
+                ]
+            )
+        sections.append(
+            f"Git median / EdenFS median = {medians['git'] / medians['eden']:.1f}×"
+        )
+        sections.append(
+            table(
+                [
+                    "Client",
+                    "Median",
+                    "p95",
+                    "First switch",
+                    "First + read",
+                    "First read",
+                    "Already local",
+                ],
+                rows,
+            )
+        )
+    read = data["readback"]
+    sections.append(
+        f"### Read {read['common']:,} common files, {read['changed']:,} changed"
+    )
+    sections.append(
+        f"Before prefetch, {read['missing']:,} changed blobs were absent from the EdenFS store."
+    )
+    for direction, label in (("older", "Older"), ("return", "Return")):
+        rows = []
+        for key, name in (("git", "Git"), ("eden", "EdenFS")):
+            r = read[direction][key]
+            rows.append(
+                [
+                    name,
+                    *(f"{r[k]:.1f} ms" for k in ("switch", "prefetch", "read")),
+                    f"{sum(r.values()):.1f} ms",
+                ]
+            )
+        sections.append(table([label, "Switch", "Prefetch", "Read", "Total"], rows))
+    return sections

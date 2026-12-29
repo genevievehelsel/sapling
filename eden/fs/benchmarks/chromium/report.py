@@ -80,11 +80,37 @@ TITLES = {
 }
 
 
+def build_report(data):
+    pairs = data.get("pairs", [data])
+    rows = []
+    for n, pair in enumerate(pairs, 1):
+        order = pair.get("build_order")
+        first = {"git": "Git", "eden": "EdenFS"}[order[0]] if order else "Unrecorded"
+        git, eden = pair["git"]["build"], pair["eden"]["build"]
+        rows.append(
+            [n, first, seconds(git), seconds(eden), f"{(eden - git) / 1000:+.2f} s"]
+        )
+    ref = pairs[0]
+    policy = (
+        "Kernel caches were dropped before each build. The trial EdenFS daemon "
+        "was restarted before each EdenFS build."
+        if ref.get("cold_build")
+        else "Kernel caches were retained. The second build may reuse shared dependency pages."
+    )
+    if len(pairs) % 2:
+        policy += " The two clients did not run first equally often."
+    return [
+        f"One first build per client per pair. {policy}",
+        table(["Pair", "First", "Git", "EdenFS", "EdenFS − Git"], rows),
+        f"Verified {ref['outputs']:,} outputs and {ref['tests']:,} test names per pair.",
+        f"Matching SHA-256 `{ref['sha256']}`",
+    ]
+
+
 def render(results):
     sections = ["# Git and EdenFS on Chromium"]
     for data in results:
         case = data["case"]
-        pair = [("Git", data["git"]), ("EdenFS", data["eden"])]
         sections.append(f"## {TITLES[case]}")
         sections.append(f"Chromium `{data['revision']}`")
         if case == "switch":
@@ -94,17 +120,9 @@ def render(results):
             sections.extend(switch_tables(data))
             continue
         if case == "build":
-            sections.append(
-                table(
-                    ["Client", "First build"],
-                    [(name, seconds(row["build"])) for name, row in pair],
-                )
-            )
-            sections.append(
-                f"Verified {data['outputs']:,} outputs and {data['tests']:,} test names."
-            )
-            sections.append(f"Matching SHA-256 `{data['sha256']}`")
+            sections.extend(build_report(data))
             continue
+        pair = [("Git", data["git"]), ("EdenFS", data["eden"])]
         if "paths" in data:
             sections.append(
                 f"{data['paths']:,} paths, {data['blobs']:,} distinct Git blobs."

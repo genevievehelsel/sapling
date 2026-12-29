@@ -5,7 +5,10 @@
 
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import report
@@ -98,7 +101,104 @@ class WorkloadTest(unittest.TestCase):
             run.selection("paths", None, None, None, sorted(paths), {"eden": {}})
 
 
+class BuildTest(unittest.TestCase):
+    def test_fresh_pairs_alternate_the_requested_order(self):
+        args = SimpleNamespace(build_pairs=2, build_order="eden-first")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(run, "benchmark", return_value={"sha256": "same"}) as bench,
+            redirect_stdout(StringIO()),
+        ):
+            result = run.build_pairs(Path(tmp), args)
+            self.assertEqual(len(result["pairs"]), 2)
+            first, second = bench.call_args_list
+            self.assertEqual(first.args[3], ("eden", "git"))
+            self.assertEqual(second.args[3], ("git", "eden"))
+            self.assertNotEqual(first.args[0], second.args[0])
+            for call in (first, second):
+                self.assertTrue((call.args[0] / "result.json").is_file())
+
+    def test_cold_build_resets_before_each_client(self):
+        events = []
+
+        def compile_target(command, *, cwd, stdout, **kwargs):
+            events.append(cwd.parent.name)
+            stdout.write("local:5 remote:0 cache:0 skip:1\nFirst build: 3.45 seconds\n")
+            output = cwd.parent / "products/Default"
+            output.mkdir(parents=True)
+            (output / "base_unittests").write_bytes(b"executable")
+            (output / ".ninja_log").write_text("0\t1\t2\tpath\thash\n")
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(
+                run, "restart_eden", side_effect=lambda src: events.append("restart")
+            ),
+            patch.object(run, "watch", return_value=1),
+            patch.object(
+                run, "drop_kernel_caches", side_effect=lambda: events.append("drop")
+            ),
+            patch.object(run.subprocess, "run", side_effect=compile_target),
+            patch.object(run, "run", return_value="Suite.\n  Case"),
+            redirect_stdout(StringIO()),
+        ):
+            for cold, order in [(True, ("eden", "git")), (False, ("git", "eden"))]:
+                roots = {k: Path(tmp) / str(cold) / k / "src" for k in run.CLIENTS}
+                for src in roots.values():
+                    src.mkdir(parents=True)
+                data = {k: {} for k in run.CLIENTS}
+                run.builds(roots, "deps", data, order, cold, None)
+                self.assertEqual(data["build_order"], list(order))
+                self.assertEqual(data["cold_build"], cold)
+        self.assertEqual(
+            events, ["restart", "drop", "eden", "drop", "git", "git", "eden"]
+        )
+
+    def test_refuse_to_restart_an_unrelated_mount(self):
+        with (
+            patch.object(run, "run", return_value="/other/src") as command,
+            self.assertRaisesRegex(RuntimeError, "only the trial mount"),
+        ):
+            run.restart_eden(Path("/trial/src"))
+        command.assert_called_once_with(Path("/trial"), "edenfsctl", "list")
+
+    def test_failed_kernel_reset_aborts_the_trial(self):
+        with (
+            patch.object(run.os, "sync") as sync,
+            patch.object(Path, "read_text", return_value="Cached: 1024 kB\n"),
+            patch.object(run, "run", side_effect=RuntimeError("denied")) as command,
+            self.assertRaisesRegex(RuntimeError, "denied"),
+        ):
+            run.drop_kernel_caches()
+        sync.assert_called_once_with()
+        command.assert_called_once_with(
+            None, "sudo", "/usr/sbin/sysctl", "-q", "-w", "vm.drop_caches=3"
+        )
+
+
 class ReportTest(unittest.TestCase):
+    def test_build_order_cache_policy_and_legacy_report(self):
+        sample = {
+            "case": "build",
+            "revision": "abc",
+            "sha256": "sha",
+            "outputs": 3,
+            "tests": 4,
+            "git": {"build": 2750},
+            "eden": {"build": 3000},
+        }
+        legacy = report.render([sample])
+        self.assertIn("Unrecorded", legacy)
+        self.assertIn("retained", legacy)
+        pairs = [
+            dict(sample, cold_build=True, build_order=order)
+            for order in (["eden", "git"], ["git", "eden"])
+        ]
+        text = report.render([{"case": "build", "revision": "abc", "pairs": pairs}])
+        self.assertIn("| 1 | EdenFS | 2.75 s | 3.00 s | +0.25 s |", text)
+        self.assertIn("| 2 | Git | 2.75 s | 3.00 s | +0.25 s |", text)
+        self.assertIn("dropped before each build", text)
+
     def test_clean_and_dirty_first_checks_are_separate_from_warm_samples(self):
         row = {
             "clone": 1234,

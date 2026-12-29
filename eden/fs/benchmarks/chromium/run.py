@@ -224,6 +224,18 @@ def eden_checkout(root, case, row, stack):
     else:
         run(root, "sl", "init", "--git", "backing")
         run(root, "sl", "-R", "backing", "config", "--local", "paths.default", url)
+        if case == "build":
+            # Keep any Sapling file cache private to this fresh backing store.
+            run(
+                root,
+                "sl",
+                "-R",
+                "backing",
+                "config",
+                "--local",
+                "remotefilelog.cachepath",
+                root / "hgcache",
+            )
         option = "git.filter=tree:0" if case == "history" else "git.depth=1"
         # Request only the pinned commit, without adding the moving main tip.
         row["fetch"], _ = timed(
@@ -609,9 +621,52 @@ def bootstrap(root, data):
     )
 
 
-def builds(roots, deps, data):
+def restart_eden(src):
+    root = src.parent
+    pid = root / "state/pid"
+    check(run(root, "edenfsctl", "list") == str(src), "Expected only the trial mount")
+    before = int(pid.read_text())
+    run(root, "edenfsctl", "stop")
+    run(root, "edenfsctl", "--home-dir", root / "home", "start")
+    after = int(pid.read_text())
+    check(
+        before != after and run(root, "edenfsctl", "list") == str(src),
+        "Trial EdenFS daemon did not restart",
+    )
+    check(
+        run(src, "sl", "log", "-r", ".", "-T", "{node}") == BUILD,
+        "Unexpected revision after restart",
+    )
+    return {"before": before, "after": after}
+
+
+def drop_kernel_caches():
+    def snapshot():
+        return {
+            line.split(":")[0]: int(line.split()[1])
+            for line in Path("/proc/meminfo").read_text().splitlines()
+            if line.startswith(("Cached:", "SReclaimable:"))
+        }
+
+    os.sync()
+    before = snapshot()
+    run(None, "sudo", "/usr/sbin/sysctl", "-q", "-w", "vm.drop_caches=3")
+    return {"before": before, "after": snapshot()}
+
+
+def builds(roots, deps, data, order, cold, stack):
+    data["build_order"] = list(order)
+    data["cold_build"] = cold
     reference = None
-    for client, src in roots.items():
+    for client in order:
+        src = roots[client]
+        if cold and client == "eden":
+            print("Restarting the private EdenFS daemon", flush=True)
+            data[client]["daemon_pid"] = restart_eden(src)
+        data[client]["watch"] = watch(src, client, stack)
+        if cold:
+            print(f"Dropping host kernel caches before {client}", flush=True)
+            data[client]["kernel_cache_kib"] = drop_kernel_caches()
         print(f"Building on {client}", flush=True)
         log = src.parent / "build.log"
         with log.open("w") as out:
@@ -651,7 +706,7 @@ def builds(roots, deps, data):
     )
 
 
-def benchmark(root, case, args):
+def benchmark(root, case, args, order=CLIENTS):
     data = {
         "started": datetime.now(UTC).isoformat(),
         "case": case,
@@ -697,8 +752,9 @@ def benchmark(root, case, args):
             data["eden"]["du"] = json.loads(
                 run(eden, "edenfsctl", "du", "--json", eden)
             )
-        for client, src in roots.items():
-            data[client]["watch"] = watch(src, client, stack)
+        if case != "build":
+            for client, src in roots.items():
+                data[client]["watch"] = watch(src, client, stack)
         if case in ("paths", "cone", "history"):
             data["staged"] = bool(args.deps_src)
             if args.deps_src:
@@ -707,7 +763,7 @@ def benchmark(root, case, args):
         if case == "switch":
             switches(roots, store, paths, args.rounds, data)
         elif case == "build":
-            builds(roots, args.deps_src, data)
+            builds(roots, args.deps_src, data, order, args.cold_build, stack)
         else:
             statuses(case, roots, data, args.rounds)
         counts = json.loads(
@@ -721,12 +777,51 @@ def benchmark(root, case, args):
     return data
 
 
+def build_pairs(root, args):
+    first = CLIENTS if args.build_order == "git-first" else CLIENTS[::-1]
+    pairs = []
+    for i in range(args.build_pairs):
+        order = first if i % 2 == 0 else first[::-1]
+        trial = root
+        if args.build_pairs > 1:
+            trial = root / f"pair-{i + 1}"
+            trial.mkdir()
+        print(f"Build pair {i + 1}: {order[0]} then {order[1]}", flush=True)
+        sample = benchmark(trial, "build", args, order)
+        if args.build_pairs == 1:
+            return sample
+        (trial / "result.json").write_text(json.dumps(sample, indent=2) + "\n")
+        if pairs:
+            check(
+                pairs[0]["sha256"] == sample["sha256"], "Binaries differ between pairs"
+            )
+        pairs.append(sample)
+    return {"case": "build", "revision": BUILD, "pairs": pairs}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="directory for trials and results")
     parser.add_argument("cases", nargs="+", choices=(*CASES, "report"))
     parser.add_argument(
         "--rounds", type=int, default=10, help="round trips per distance"
+    )
+    parser.add_argument(
+        "--build-order",
+        choices=("git-first", "eden-first"),
+        default="git-first",
+        help="first pair's compilation order",
+    )
+    parser.add_argument(
+        "--build-pairs",
+        type=int,
+        default=1,
+        help="fresh build pairs with alternating order (default: 1)",
+    )
+    parser.add_argument(
+        "--cold-build",
+        action="store_true",
+        help="restart the trial daemon and use sudo to drop host-wide kernel caches before each build",
     )
     parser.add_argument(
         "--git-source", type=Path, help="local full Git source for switch"
@@ -740,6 +835,10 @@ def main():
     output = args.output.resolve()
     if args.rounds < 1:
         parser.error("rounds must be positive")
+    if args.build_pairs < 1:
+        parser.error("build-pairs must be positive")
+    if args.cold_build and "build" not in args.cases:
+        parser.error("--cold-build requires the build case")
     if "build" in args.cases and not args.deps_src:
         parser.error("build requires --deps-src and uses sudo systemd-run")
     if args.deps_src:
@@ -765,7 +864,11 @@ def main():
             if root.exists() or (output / f"{case}.json").exists():
                 parser.error(f"Use a fresh directory for {case}")
             root.mkdir()
-            data = benchmark(root, case, args)
+            data = (
+                build_pairs(root, args)
+                if case == "build"
+                else benchmark(root, case, args)
+            )
             with (output / f"{case}.json").open("x") as f:
                 json.dump(data, f, indent=2)
                 f.write("\n")

@@ -45,8 +45,8 @@ from the JSON files alone. Use a new directory to repeat a case.
 **Budget for the full suite.** A full Git clone alone used about 73 GiB
 and took nearly an hour on the reference host. Allow several hours and
 roughly 150 GiB for the combined trials, plus space for the dependency
-checkout. The harness runs the requested cases sequentially. It does not
-drop kernel caches. Keep the machine idle during comparisons.
+checkout. The harness runs the requested cases sequentially and retains
+kernel caches by default. Keep the machine idle during comparisons.
 
 For `bootstrap` and `build`, install
 [depot_tools and the Linux build prerequisites](https://github.com/chromium/chromium/blob/34b49351fd0dcfb9c648a8c75bed833ffb25d465/docs/linux/build_instructions.md).
@@ -75,6 +75,46 @@ python3 run.py "$HOME/chromium-suite" \
   new backing store with history.
 * Use `--rounds 1` for a short functional check. The default is ten round
   trips per distance and twenty warm status samples per condition.
+
+## Compare first builds in both orders
+
+One build pair compiles `base_unittests` once per client. The default is
+one pair, Git first. Both clients use the same compiler, sysroot and
+third-party files. A second build can benefit from pages the first loaded.
+For a comparison, use an even number of pairs. Each pair gets fresh
+checkouts, EdenFS state, Sapling cache paths and output directories.
+Allow about 15 GiB per pair in addition to the shared dependency checkout.
+
+```sh
+python3 run.py "$HOME/chromium-builds" build --deps-src "$DEPS_SRC" \
+  --build-order eden-first --build-pairs 2
+```
+
+This runs EdenFS then Git, followed by Git then EdenFS. Use
+`--build-order git-first` to reverse the sequence. `--rounds` only
+controls status and switch samples. Multiple pairs save individual
+`build/pair-N/result.json` files and a combined `build.json`.
+
+**Use `--cold-build` only on a dedicated Linux test host.** This option
+syncs writes and runs `sudo /usr/sbin/sysctl -q -w vm.drop_caches=3`
+before calling each client's build helper. The [kernel cache reset](https://docs.kernel.org/admin-guide/sysctl/vm.html#drop-caches)
+affects every process on the host. It releases clean page cache and
+reclaimable directory entries and inodes. Active pages can remain resident.
+The runner also stops and starts the private trial daemon before each
+EdenFS build, verifies the process changed, then registers Watchman.
+All these steps run outside the build timer.
+
+```sh
+python3 run.py "$HOME/chromium-cold" build --deps-src "$DEPS_SRC" \
+  --build-order eden-first --build-pairs 2 --cold-build
+```
+
+The report records who went first and the time difference for each pair.
+Positive differences mean EdenFS took longer. The JSON includes the daemon
+process IDs and host-wide `Cached` and `SReclaimable` readings in KiB
+around each reset. Treat a single pair as an observation. Matching
+executables verify the work performed, and alternating order helps expose
+timing bias. Neither establishes the size of the cache effect by itself.
 
 ## What to compare
 

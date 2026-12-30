@@ -79,6 +79,9 @@ TITLES = {
     "build": "First build of base_unittests",
     "git-partial-variants": "Partial Git clones",
     "eden-transfers": "EdenFS backing clone downloads",
+    "full-clones": "Full Git clones of the live main branch",
+    "status-changes": "Status with tracked edits",
+    "status-ignores": "EdenFS status with and without local ignore files",
 }
 
 
@@ -88,10 +91,10 @@ def transfer_table(samples):
         [
             (
                 label,
-                f"{s['total_bytes']:,}",
+                f"{s['total_bytes']:,}" if "total_bytes" in s else "Unrecorded",
                 s["git_size"],
                 f"{s['git_mib_per_s']:.2f} MiB/s",
-                seconds(s["receive_ms"]),
+                seconds(s["receive_ms"]) if "receive_ms" in s else "Unrecorded",
             )
             for label, s in samples
         ],
@@ -179,6 +182,128 @@ def eden_transfer_report(data):
     ]
 
 
+def full_clone_report(data):
+    runs = data["runs"]
+    rows = [
+        [i, r["head"][:12], seconds(r["transfer"]["wall_ms"]), size(r["bytes"])]
+        for i, r in enumerate(runs, 1)
+    ]
+    rows.append(
+        [
+            "Median",
+            "",
+            seconds(median(r["transfer"]["wall_ms"] for r in runs)),
+            size(median(r["bytes"] for r in runs)),
+        ]
+    )
+    return [
+        table(["Run", "Main", "Clone and checkout", "Fresh disk"], rows),
+        transfer_table([(f"Run {i}", r["transfer"]) for i, r in enumerate(runs, 1)]),
+        "Each clone includes the default checkout. Receiving objects takes place inside the timer.",
+    ]
+
+
+def edited_status_report(data):
+    labels = {"git": "Full Git", "partial": "Partial Git", "eden": "EdenFS"}
+
+    def summary(samples):
+        return f"{median(samples):.1f} / {p95(samples):.1f}"
+
+    results = [
+        (
+            f"Median / p95 in milliseconds over {data['rounds'] * 2} cycles. "
+            "Each cycle starts clean, appends a comment to tracked files, waits "
+            "for Watchman and runs status twice. The first batch column shows "
+            "the first observation included in the after-sync distribution. "
+            "File edits and restoration are outside the timers. The Watchman "
+            "barrier includes CLI startup and is timed separately."
+        ),
+        table(
+            ["Clean checkout", "Median / p95 (ms)"],
+            [(label, summary(data[key]["clean"])) for key, label in labels.items()],
+        ),
+    ]
+    for case in data["edits"]:
+        folders = case["directories"]
+        areas = case["top_level"]
+        results.append(
+            f"### {case['files']:,} edits, {case['layout']} "
+            f"({folders:,} parent {'directory' if folders == 1 else 'directories'}, "
+            f"{areas} top-level {'directory' if areas == 1 else 'directories'})"
+        )
+        results.append(
+            table(
+                [
+                    "Client",
+                    "First batch (ms)",
+                    "After sync (ms)",
+                    "Repeat (ms)",
+                    "Watchman sync alone (ms)",
+                ],
+                [
+                    (
+                        label,
+                        f"{case[key]['after_edits'][0]:.1f}",
+                        summary(case[key]["after_edits"]),
+                        summary(case[key]["repeat"]),
+                        summary(case[key]["watch_sync"]),
+                    )
+                    for key, label in labels.items()
+                ],
+            )
+        )
+    warnings = data.get("fuse", {}).get("ignore_read_warnings", 0)
+    if warnings:
+        results.append(
+            f"The EdenFS daemon logged {warnings} ignore-file read warnings. "
+            "Every status result still matched its expected paths."
+        )
+    return results
+
+
+def ignore_report(data):
+    results = [
+        (
+            f"Median / p95 in milliseconds over {data['rounds'] * 2} independent mounts per row. "
+            "Edited source files were already local. The runner checked the nested "
+            "ignore blobs before and after the first status with lazy fetching disabled. "
+            "The last columns count trials with every blob local afterward and "
+            "the total number of ignore-file read warnings."
+        )
+    ]
+    for case in data["ignores"]:
+        results.append(f"### {case['files']:,} edits, {case['layout']}")
+        rows = []
+        for key, label in (("missing", "Download needed"), ("cached", "Already local")):
+            samples = case[key]
+            first = [s["first_ms"] for s in samples]
+            repeat = [s["repeat_ms"] for s in samples]
+            rows.append(
+                [
+                    label,
+                    len(case["ignore_paths"]),
+                    f"{median(first):.1f} / {p95(first):.1f}",
+                    f"{median(repeat):.1f} / {p95(repeat):.1f}",
+                    sum(s["local_after"] == case["ignore_blobs"] for s in samples),
+                    sum(s["ignore_read_warnings"] for s in samples),
+                ]
+            )
+        results.append(
+            table(
+                [
+                    "Nested `.gitignore`",
+                    "Paths",
+                    "First (ms)",
+                    "Repeat (ms)",
+                    "Complete",
+                    "Warnings",
+                ],
+                rows,
+            )
+        )
+    return results
+
+
 def build_report(data):
     pairs = data.get("pairs", [data])
     rows = []
@@ -211,7 +336,8 @@ def render(results):
     for data in results:
         case = data["case"]
         sections.append(f"## {TITLES[case]}")
-        sections.append(f"Chromium `{data['revision']}`")
+        if case != "full-clones":
+            sections.append(f"Chromium `{data['revision']}`")
         if data.get("git_mode"):
             flags = (
                 "--filter=blob:none"
@@ -223,6 +349,9 @@ def render(results):
         if trial.get("git_version") and trial.get("kernel"):
             version = trial["git_version"].removeprefix("git version ")
             sections.append(f"Git `{version}` · Linux `{trial['kernel']}`")
+        if case == "full-clones":
+            sections.extend(full_clone_report(data))
+            continue
         if case in ("git-partial-variants", "eden-transfers"):
             sections.extend(
                 partial_report(data)
@@ -239,6 +368,12 @@ def render(results):
                 f"On Linux `{trial['kernel']}`, EdenFS disabled caching for missing names. "
                 "Repeated attempts to find a missing header can require a new lookup each time."
             )
+        if case == "status-changes":
+            sections.extend(edited_status_report(data))
+            continue
+        if case == "status-ignores":
+            sections.extend(ignore_report(data))
+            continue
         if case == "switch":
             sections.append(
                 f"Each median covers {2 * data['rounds']} switches, excluding the initial round trip."

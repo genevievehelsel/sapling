@@ -43,6 +43,9 @@ from the JSON files alone. Use a new directory to repeat a case.
 | `build` | First local build of `base_unittests`, including EdenFS prefetch |
 | `git-partial-variants` | Partial Git metadata and checkout separately, for all branches and for one commit |
 | `eden-transfers` | Repeated Sapling backing downloads, EdenFS mounts and a depth-one flag check |
+| `full-clones` | Repeated default Git clones, including checkout of live main |
+| `status-changes` | Clean status and tracked edits in full Git, partial Git and EdenFS |
+| `status-ignores` | First EdenFS status with nested ignore files missing or already local |
 
 **Budget for the full suite.** A full Git clone alone used about 73 GiB
 and took nearly an hour on the reference host. Allow several hours and
@@ -77,6 +80,92 @@ python3 run.py "$HOME/chromium-suite" \
   new backing store with history.
 * Use `--rounds 1` for a short functional check. The default is ten round
   trips per distance and twenty warm status samples per condition.
+
+## Measure status with tracked edits
+
+```sh
+python3 run.py "$HOME/chromium-edits" status-changes --git-source /path/to/full/src
+```
+
+The runner creates separate working trees at the pinned Chromium commit.
+`--git-source` lets the full Git checkout borrow local objects. The source
+working tree is never edited. Without it the runner downloads a full clone.
+Partial Git keeps the pinned commit's ancestry using `--filter=blob:none`.
+EdenFS keeps main's history and prefetches the selected files before timing.
+
+* **Clustered.** Ten files in one directory, then 1,000 files in five
+  sibling directories under `third_party/blink/renderer/core`.
+* **Spread.** One file per directory. The ten-file sample spans ten
+  top-level directories. The larger sample spans 41.
+
+Every client starts with identical contents. Each batch appends the same
+comment to existing, unstaged `.cc` files. After Watchman synchronizes,
+the runner times a plain `git status` or `sl status` and immediately times
+a second invocation with no further edits. Each timer includes process
+startup, requests made by the command itself and capturing its output.
+The runner checks the reported paths, removes only its appended bytes
+and verifies clean status before repeating. It rotates client and layout
+order. The default is 20 samples for each timing per client and layout.
+
+The first check measures command latency once the edits are visible.
+Running status immediately after a save can also involve waiting for the
+watcher. The report lists the explicit Watchman synchronization time
+separately, including the cost of starting its CLI. File writes and
+resetting the working trees are outside the timers. See
+`status-changes.json` for the selected paths and individual samples.
+
+Check the first batch as well as the median and p95. The runner
+prefetches the edited files, but the first visit to a directory can
+also fetch a missing `.gitignore`. With 20 samples, nearest-rank p95
+excludes the single slowest observation. The report flags ignore-file
+read warnings found in the daemon log.
+
+## Separate first-use ignore file downloads
+
+```sh
+python3 run.py "$HOME/chromium-ignores" status-ignores
+```
+
+This EdenFS-only case repeats the same edit layouts on fresh mounts.
+It prepares two backing stores from the same full-history clone. Both
+have the edited source contents and root `.gitignore` locally.
+Use a short output path so the trial daemon's Unix socket path fits
+within the Linux length limit.
+
+* **Download needed** starts without the nested `.gitignore` blobs from
+  the edited files' parent directories and ancestors.
+* **Already local** starts with those blobs prefetched in the backing
+  store. A new daemon still has to load the rules.
+
+The runner alternates which condition runs first. It checks the required
+objects with Git lazy fetching disabled just before the first status
+and again before the repeat. The timers include any downloads initiated
+by `sl status`. They exclude setup, edits, explicit Watchman synchronization
+and object checks. The JSON records how many distinct ignore blobs were
+local before and after the first call. The report counts complete trials
+and ignore-file read warnings separately.
+
+Use a filesystem with copy-on-write file cloning, such as Btrfs, to avoid
+copying the entire backing store for every sample. The default is 20
+independent mounts per row (160 total). Each temporary trial is removed
+after its daemon stops. Use `--rounds 1` for two samples per row.
+The full and partial Git working trees in `status-changes` already
+contain the tracked ignore files.
+
+## Repeat the default Git clone
+
+```sh
+python3 run.py "$HOME/chromium-clones" full-clones --transfer-runs 3
+```
+
+This times `git clone --progress` from GitHub with normal branch and tag
+selection, full history and the default checkout. Each run records its own
+main commit. The tip can move between runs. As with the transfer cases,
+install GNU time and util-linux `script`. The timer includes receiving
+objects, resolving deltas and writing the working tree. Cleanup and
+allocated disk measurements run after the timer stops. The runner saves
+each sample before removing its temporary clone to reclaim space for the
+next download. Budget enough disk for a full clone at a time.
 
 ## Reproduce the download and partial checkout tables
 
@@ -280,7 +369,7 @@ build uses its descendant `6d99440702f5`, which adds the helpers and
 profiles. Hardware, cache state, service load and transfer rates can all
 change elapsed times.
 
-Each trial gets its own EdenFS home and state. The runner removes its
+Each EdenFS trial gets its own home and state. The runner removes its
 Watchman registrations and stops its daemon on normal exit or an exception.
 After an interruption, check for active mounts before removing any trial
 directories. Keep the JSON and report files if you want to compare runs.

@@ -12,10 +12,13 @@ import platform
 import resource
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.request
-from contextlib import ExitStack
+from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
+from itertools import zip_longest
 from pathlib import Path
 
 from report import render
@@ -28,7 +31,7 @@ BUILD = "6d99440702f52e0a4bc0a443c010df327f7c6d16"
 PROFILE_BLOB = "522af35c5fc79548c80ea455e11aa4781f97118d"
 DEPS_BLOB = "ef60d93564fdf7dc1cb29b143b6c103c5c91bb3c"
 CLIENTS = ("git", "eden")
-TRANSFER_CASES = ("git-partial-variants", "eden-transfers")
+TRANSFER_CASES = ("git-partial-variants", "eden-transfers", "full-clones")
 CASES = (
     "depth",
     "full",
@@ -38,6 +41,8 @@ CASES = (
     "switch",
     "bootstrap",
     "build",
+    "status-changes",
+    "status-ignores",
     *TRANSFER_CASES,
 )
 TUNED = """[blobcache]
@@ -247,7 +252,7 @@ def git_checkout(root, case, row, paths, source, mode=None):
     )
 
 
-def eden_checkout(root, case, row, stack, history_build=False):
+def eden_checkout(root, case, row, stack, history_build=False, seed=None):
     backing = root / "backing"
     store = backing / ".sl/store/git"
     home = root / "home"
@@ -258,7 +263,9 @@ def eden_checkout(root, case, row, stack, history_build=False):
     url, rev = (FORK, BUILD) if case == "build" else (UPSTREAM, BASE)
     tuned = case in ("paths", "cone", "history", "build")
     (home / ".edenrc").write_text(TUNED if tuned else "")
-    if case == "eden-transfers":
+    if seed:
+        run(root, "cp", "-a", "--reflink=auto", seed, backing)
+    elif case == "eden-transfers":
         row["transfer"] = sapling_transfer(root, store, depth_one=False)
         row["fetch"] = row["transfer"]["wall_ms"]
         row["backing_bytes"] = disk(backing)
@@ -409,16 +416,296 @@ def watch(src, client, stack):
 PROBE = "chromium-benchmark-untracked"
 
 
-def status(src, client, dirty=False):
+def status(src, client, dirty=False, modified=None):
     cmd = "git" if client == "git" else "sl"
     ms, output = timed(run, src, cmd, "status")
-    if dirty:
+    if modified:
+        # Validate the same plain status output that was timed. Use simple
+        # ASCII paths so Git's quoting rules cannot change a filename.
+        lines = output.splitlines()
+        if client == "git":
+            lines = [line for line in lines if line.startswith("\t")]
+            prefix = "\tmodified:"
+        else:
+            prefix = "M "
+        reported = {
+            line[len(prefix) :].strip() for line in lines if line.startswith(prefix)
+        }
+        check(
+            len(lines) == len(modified) and reported == modified,
+            f"{cmd} status did not report exactly the edited files",
+        )
+    elif dirty:
         check(PROBE in output, f"{cmd} did not report the probe")
     elif client == "git":
         check("working tree clean" in output, output[:500])
     else:
         check(not output, output[:500])
     return ms
+
+
+def edit_sets(paths, count):
+    """Select neighboring C++ sources and one file per unrelated directory."""
+    cluster = "third_party/blink/renderer/core/"
+    siblings = defaultdict(list)
+    spread = {}
+    for path in sorted(paths):
+        parent = path.rpartition("/")[0]
+        if parent.startswith(cluster):
+            if "/" not in parent.removeprefix(cluster):
+                siblings[parent].append(path)
+        elif parent:
+            spread.setdefault(parent, path)
+
+    # Fill the largest sibling directories first. For the other set, cycle
+    # through top-level directories before taking another file from any one.
+    nearby = sorted(siblings, key=lambda name: (-len(siblings[name]), name))
+    clustered = [name for d in nearby for name in siblings[d]][:count]
+    by_root = defaultdict(list)
+    for name in spread.values():
+        by_root[name.split("/", 1)[0]].append(name)
+    scattered = [p for group in zip_longest(*by_root.values()) for p in group if p][
+        :count
+    ]
+    check(len(clustered) == len(scattered) == count, "Not enough eligible C++ sources")
+    return {"clustered": clustered, "spread": scattered}
+
+
+EDIT = b"\n// Status benchmark edit\n"
+
+
+@contextmanager
+def edited_files(src, paths, sizes):
+    # Only touch files in the new trial checkout. Keep writes, synchronization,
+    # restoration and cleanliness checks outside the two status timers.
+    edited = []
+    try:
+        for name in paths:
+            path = src / name
+            with path.open("r+b") as f:
+                check(f.seek(0, os.SEEK_END) == sizes[name], f"Changed input: {name}")
+                f.write(EDIT)
+            edited.append(name)
+        yield
+    finally:
+        for name in edited:
+            with (src / name).open("r+b") as f:
+                f.seek(sizes[name])
+                check(f.read() == EDIT, f"Unexpected edit in {name}")
+                f.truncate(sizes[name])
+
+
+def edit_sample(src, client, paths, sizes):
+    with edited_files(src, paths, sizes):
+        sync_ms, _ = timed(clock, src)
+        expected = set(paths)
+        first = status(src, client, modified=expected)
+        repeat = status(src, client, modified=expected)
+    clock(src)
+    status(src, client)
+    return first, repeat, sync_ms
+
+
+def edit_paths(git):
+    tree = run(git, "git", "--no-lazy-fetch", "ls-tree", "-rz", BASE)
+    eligible = (
+        line.split("\t", 1)[1]
+        for line in tree.split("\0")
+        if line.startswith("100644 blob ")
+        and line.endswith(".cc")
+        and line.isascii()
+        and '"' not in line
+        and "\\" not in line
+    )
+    return edit_sets(eligible, 1000)
+
+
+def changed_status(root, data, args):
+    roots = {k: root / k / "src" for k in ("git", "partial", "eden")}
+    for src in roots.values():
+        src.parent.mkdir()
+    git, partial, eden = roots.values()
+    data["shared_full_objects"] = args.git_source is not None
+    print("Preparing full Git and partial Git", flush=True)
+    git_checkout(git.parent, "switch", data["git"], None, args.git_source)
+    data["partial"] = {}
+    git_checkout(partial.parent, "switch", data["partial"], None, None, "partial")
+    _, older, probe = JUMPS[-1]
+    check_transfer_store(partial / ".git", False)
+    check(
+        run(partial, "git", "config", "remote.origin.partialclonefilter")
+        == "blob:none",
+        "Expected a blobless partial clone",
+    )
+    check(local(git, [f"{older}:{probe}"]) == 1, "Full Git lacks history")
+    check(
+        local(partial, [f"{older}:{probe}"]) == 0,
+        "Partial Git already has old contents",
+    )
+    sets = edit_paths(git)
+    paths = sorted(sets["clustered"] + sets["spread"])
+    print("Preparing EdenFS and verifying edit inputs", flush=True)
+    with ExitStack() as stack:
+        store = eden_checkout(eden.parent, "switch", data["eden"], stack)
+        data["prefetch_ms"] = prefetch(eden, paths)
+        ids = inventory(git, BASE, paths)
+        check(
+            local(store, ids.values()) == len(set(ids.values())), "Missing edit inputs"
+        )
+        sizes = {}
+        for path in paths:
+            check(
+                all((src / path).resolve() == src / path for src in roots.values()),
+                f"Expected regular file: {path}",
+            )
+            content = (git / path).read_bytes()
+            check(
+                all((src / path).read_bytes() == content for src in (partial, eden)),
+                f"Different contents at {path}",
+            )
+            sizes[path] = len(content)
+        clients = [("git", "git"), ("partial", "git"), ("eden", "eden")]
+        for key, client in clients:
+            src = roots[key]
+            data[key]["watch"] = watch(src, client, stack)
+            data[key]["first_clean"] = status(src, client)
+            data[key]["clean"] = []
+        data["paths"] = sets
+        cases = [{"layout": layout, "files": n} for n in (10, 1000) for layout in sets]
+        for case in cases:
+            selected = sets[case["layout"]][: case["files"]]
+            case["directories"] = len({p.rsplit("/", 1)[0] for p in selected})
+            case["top_level"] = len({p.split("/", 1)[0] for p in selected})
+            for key in roots:
+                case[key] = {"after_edits": [], "repeat": [], "watch_sync": []}
+        data["edits"] = cases
+        for _ in range(2 * args.rounds):
+            for key, client in clients:
+                data[key]["clean"].append(status(roots[key], client))
+            clients = clients[1:] + clients[:1]
+        for i in range(2 * args.rounds):
+            print(f"Edit cycle {i + 1} of {2 * args.rounds}", flush=True)
+            for case in cases:
+                selected = sets[case["layout"]][: case["files"]]
+                for key, client in clients:
+                    first, repeat, sync_ms = edit_sample(
+                        roots[key], client, selected, sizes
+                    )
+                    case[key]["after_edits"].append(first)
+                    case[key]["repeat"].append(repeat)
+                    case[key]["watch_sync"].append(sync_ms)
+                clients = clients[1:] + clients[:1]
+            cases = cases[1:] + cases[:1]
+        data["fuse"] = fuse_stats(
+            eden.parent,
+            json.loads(
+                run(eden, "edenfsctl", "debug", "thrift", "--json", "getCounters")
+            ),
+        )
+
+
+def ancestor_ignores(paths):
+    # The clean status can already read the repository's root ignore file.
+    return {
+        str(parent / ".gitignore")
+        for name in paths
+        for parent in Path(name).parents
+        if parent != Path(".")
+    }
+
+
+def ignore_sample(root, seed, paths, sizes, ids, cached):
+    # A visit to one edited directory must not warm another trial.
+    trial = Path(tempfile.mkdtemp(dir=root))
+    src = trial / "src"
+    with ExitStack() as stack:
+        store = eden_checkout(trial, "status-ignores", {}, stack, seed=seed)
+        for name in paths:
+            check(
+                len((src / name).read_bytes()) == sizes[name], "Unexpected edit input"
+            )
+        watch(src, "eden", stack)
+        status(src, "eden")
+        with edited_files(src, paths, sizes):
+            clock(src)
+            expected = len(ids) if cached else 0
+            before = local(store, ids)
+            check(before == expected, "Unexpected .gitignore cache state before status")
+            first = status(src, "eden", modified=set(paths))
+            after = local(store, ids)
+            repeat = status(src, "eden", modified=set(paths))
+        clock(src)
+        status(src, "eden")
+    warnings = fuse_stats(trial, {}).get("ignore_read_warnings", 0)
+    check(not src.is_mount(), "Trial mount still active")
+    shutil.rmtree(trial)
+    return {
+        "first_ms": first,
+        "repeat_ms": repeat,
+        "local_before": before,
+        "local_after": after,
+        "ignore_read_warnings": warnings,
+    }
+
+
+def ignore_status(root, data, rounds):
+    missing = root / "missing"
+    cached = root / "cached"
+    missing.mkdir()
+    cached.mkdir()
+    print("Preparing two EdenFS stores with identical edit inputs", flush=True)
+    with ExitStack() as stack:
+        store = eden_checkout(missing, "switch", {}, stack)
+        sets = edit_paths(store)
+        files = sorted(sets["clustered"] + sets["spread"])
+        ignores = inventory(store, BASE, ancestor_ignores(files))
+        prefetch(missing / "src", files + [".gitignore", ".gitmodules"])
+        sizes = {p: len((missing / "src" / p).read_bytes()) for p in files}
+        check(local(store, ignores.values()) == 0, "Nested ignore files already local")
+    with ExitStack() as stack:
+        store = eden_checkout(
+            cached, "status-ignores", {}, stack, seed=missing / "backing"
+        )
+        prefetch(cached / "src", sorted(ignores))
+        check(
+            local(store, ignores.values()) == len(set(ignores.values())),
+            "Failed to prefetch nested ignore files",
+        )
+
+    data["paths"] = sets
+    cases = []
+    for count in (10, 1000):
+        for layout, paths in sets.items():
+            names = sorted(ancestor_ignores(paths[:count]) & ignores.keys())
+            check(names, "Expected nested ignore files")
+            cases.append(
+                {
+                    "files": count,
+                    "layout": layout,
+                    "ignore_paths": names,
+                    "ignore_blobs": len({ignores[p] for p in names}),
+                    "missing": [],
+                    "cached": [],
+                }
+            )
+    data["ignores"] = cases
+    for i in range(2 * rounds):
+        print(f"Ignore cycle {i + 1} of {2 * rounds}", flush=True)
+        for case in cases:
+            paths = sets[case["layout"]][: case["files"]]
+            ids = {ignores[p] for p in case["ignore_paths"]}
+            for seed in (missing, cached) if i % 2 == 0 else (cached, missing):
+                sample = ignore_sample(
+                    root, seed / "backing", paths, sizes, ids, seed == cached
+                )
+                case[seed.name].append(sample)
+                print(
+                    f"{case['files']} {case['layout']} {seed.name}: "
+                    f"{sample['first_ms']:.2f} ms, "
+                    f"{sample['local_before']} to {sample['local_after']} local blobs",
+                    flush=True,
+                )
+        cases = cases[1:] + cases[:1]
 
 
 def stage_status_inputs(roots, deps):
@@ -833,6 +1120,10 @@ def fuse_stats(root, counts):
                     stats["wanted"] = line.split(", want=")[-1].split()
                 if "Mitigate kernel INVAL_ENTRY bug. Negative dentry TTL=0." in line:
                     stats["negative_ttl_mitigation"] = True
+                if "error reading ignore file:" in line:
+                    stats["ignore_read_warnings"] = (
+                        stats.get("ignore_read_warnings", 0) + 1
+                    )
     return stats
 
 
@@ -990,6 +1281,54 @@ def eden_transfers(root, count):
     return {"runs": rows, "depth_check": depth}
 
 
+def full_clones(root, count):
+    # Match a normal clone, including checkout of the live default branch.
+    # Each run owns its temporary tree. Keep the samples between downloads.
+    rows = []
+    for i in range(1, count + 1):
+        print(f"Full Git clone {i} of {count}", flush=True)
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            src = Path(tmp) / "src"
+            sample = measure(
+                tmp, src / ".git", "git", "clone", "--progress", UPSTREAM, "src"
+            )
+            check_transfer_store(src / ".git", False)
+            check(
+                run(src, "git", "config", "remote.origin.fetch")
+                == "+refs/heads/*:refs/remotes/origin/*",
+                "Expected all branches",
+            )
+            check(
+                "remote.origin.partialclonefilter"
+                not in run(src, "git", "config", "--name-only", "--list"),
+                "Unexpected partial clone",
+            )
+            row = {
+                "transfer": sample,
+                "head": run(src, "git", "rev-parse", "HEAD"),
+                "bytes": disk(src),
+                "git_bytes": disk(src / ".git"),
+                "tags": len(run(src, "git", "tag", "--list").splitlines()),
+                "remote_branches": sum(
+                    not line.endswith("/HEAD")
+                    for line in run(
+                        src,
+                        "git",
+                        "for-each-ref",
+                        "--format=%(refname)",
+                        "refs/remotes/origin",
+                    ).splitlines()
+                ),
+            }
+            check(
+                not run(src, "git", "--no-lazy-fetch", "status", "--porcelain"),
+                "Unexpected changes in full clone",
+            )
+            (root / f"run-{i}.json").write_text(json.dumps(row, indent=2) + "\n")
+            rows.append(row)
+    return rows
+
+
 def benchmark(root, case, args, order=CLIENTS):
     mode = args.git_mode
     data = {
@@ -1001,6 +1340,10 @@ def benchmark(root, case, args, order=CLIENTS):
         "kernel": platform.release(),
         "git_version": run(root, "git", "--version"),
     }
+    if case == "full-clones":
+        del data["revision"]  # Each live clone records its own HEAD.
+        data["runs"] = full_clones(root, args.transfer_runs)
+        return data
     if case == "git-partial-variants":
         for name in ("all-branches", "depth-one"):
             print(f"Partial Git clone: {name}", flush=True)
@@ -1012,6 +1355,12 @@ def benchmark(root, case, args, order=CLIENTS):
         return data
     data.update(rounds=args.rounds, git={}, eden={})
     data["watchman_version"] = run(root, "watchman", "--version")
+    if case == "status-changes":
+        changed_status(root, data, args)
+        return data
+    if case == "status-ignores":
+        ignore_status(root, data, args.rounds)
+        return data
     if case == "bootstrap":
         bootstrap(root, data)
         return data
@@ -1136,7 +1485,7 @@ def main():
         "--transfer-runs",
         type=int,
         default=3,
-        help="fresh full-history clones for eden-transfers (default: 3)",
+        help="fresh downloads for eden-transfers or full-clones (default: 3)",
     )
     parser.add_argument(
         "--git-mode",
@@ -1164,7 +1513,9 @@ def main():
         help="restart the trial daemon and use sudo to drop host-wide kernel caches before each build",
     )
     parser.add_argument(
-        "--git-source", type=Path, help="local full Git source for switch"
+        "--git-source",
+        type=Path,
+        help="local full Git source for switch or status-changes",
     )
     parser.add_argument(
         "--deps-src",
@@ -1202,7 +1553,7 @@ def main():
     os.environ.update(LC_ALL="C.UTF-8", DEPOT_TOOLS_UPDATE="0", DEPOT_TOOLS_METRICS="0")
     for case in args.cases:
         if case != "report":
-            if case != "git-partial-variants":
+            if case not in ("git-partial-variants", "full-clones"):
                 _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
                 if hard != resource.RLIM_INFINITY and hard < 131072:
                     parser.error("Increase the hard open-file limit to at least 131072")

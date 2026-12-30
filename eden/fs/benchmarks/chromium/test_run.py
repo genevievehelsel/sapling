@@ -19,6 +19,77 @@ import transfer
 
 
 class WorkloadTest(unittest.TestCase):
+    def test_nested_ignore_candidates_exclude_root_and_deduplicate(self):
+        names = run.ancestor_ignores(["src/a/file.cc", "src/a/other.cc", "src/b/x.cc"])
+        self.assertEqual(
+            names, {"src/.gitignore", "src/a/.gitignore", "src/b/.gitignore"}
+        )
+
+    def test_status_files_are_distinct_and_repeatable(self):
+        parent = "third_party/blink/renderer/core"
+        near = [f"{parent}/css/{i}.cc" for i in range(3)] + [f"{parent}/dom/z.cc"]
+        far = ["a/one/a.cc", "a/one/b.cc", "a/two/c.cc", "b/d/e.cc", "c/e/f.cc"]
+        sets = run.edit_sets(reversed(far + near), 4)
+        self.assertEqual(sets["clustered"], near)
+        self.assertEqual(sets["spread"], [far[0], far[3], far[4], far[2]])
+        self.assertEqual(sets, run.edit_sets(near + far, 4))
+        with self.assertRaisesRegex(RuntimeError, "Not enough"):
+            run.edit_sets(near + far, 5)
+
+    def test_real_tracked_edits_restored_after_both_samples(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "clock"):
+            paths = ["one/a.cc", "two/b.cc"]
+            repo, _ = self.make_repo(Path(tmp), paths)
+            times = run.edit_sample(repo, "git", paths, {p: len(p) for p in paths})
+            self.assertEqual(len(times), 3)
+            self.assertTrue(all(ms > 0 for ms in times))
+            self.assertEqual(run.run(repo, "git", "status", "--porcelain"), "")
+            for p in paths:
+                self.assertEqual((repo / p).read_text(), p)
+
+    def test_status_rejects_wrong_paths_and_restores_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "clock"):
+            root = Path(tmp)
+            p = root / "tracked.cc"
+            p.write_bytes(b"hello")
+            with (
+                patch.object(run, "run", return_value="M different.cc"),
+                self.assertRaisesRegex(RuntimeError, "exactly"),
+            ):
+                run.edit_sample(root, "eden", [p.name], {p.name: 5})
+            self.assertEqual(p.read_bytes(), b"hello")
+            with patch.object(run, "run", return_value="M tracked.cc"):
+                run.status(root, "eden", modified={p.name})
+            with (
+                patch.object(
+                    run,
+                    "run",
+                    return_value="Changes:\n\tmodified:   tracked.cc\n\tunexpected",
+                ),
+                self.assertRaisesRegex(RuntimeError, "exactly"),
+            ):
+                run.status(root, "git", modified={p.name})
+
+    @unittest.skipUnless(
+        sys.platform == "linux", "requires GNU time and util-linux script"
+    )
+    def test_full_clone_repeats_use_independent_temporary_trees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, head = self.make_repo(root, ["README.md", *map(str, range(1000))])
+            out = root / "runs"
+            out.mkdir()
+            with (
+                patch.object(run, "UPSTREAM", repo.as_uri()),
+                redirect_stdout(StringIO()),
+            ):
+                rows = run.full_clones(out, 2)
+            self.assertEqual([r["head"] for r in rows], [head, head])
+            self.assertTrue(all(r["bytes"] >= r["git_bytes"] > 0 for r in rows))
+            self.assertEqual(
+                sorted(p.name for p in out.iterdir()), ["run-1.json", "run-2.json"]
+            )
+
     @unittest.skipUnless(
         sys.platform == "linux", "requires GNU time and util-linux script"
     )
@@ -309,6 +380,91 @@ class TransferTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
+    def test_ignore_report_keeps_warnings_and_incomplete_samples(self):
+        missing = {
+            "first_ms": 820,
+            "repeat_ms": 190,
+            "local_after": 1,
+            "ignore_read_warnings": 1,
+        }
+        cached = {
+            "first_ms": 183,
+            "repeat_ms": 181,
+            "local_after": 2,
+            "ignore_read_warnings": 0,
+        }
+        case = {
+            "layout": "spread",
+            "files": 10,
+            "ignore_paths": ["a", "b"],
+            "ignore_blobs": 2,
+            "missing": [missing, cached],
+            "cached": [cached, cached],
+        }
+        result = report.render(
+            [
+                {
+                    "case": "status-ignores",
+                    "revision": "abc",
+                    "rounds": 1,
+                    "ignores": [case],
+                }
+            ]
+        )
+        self.assertIn(
+            "| Download needed | 2 | 501.5 / 820.0 | 185.5 / 190.0 | 1 | 1 |", result
+        )
+        self.assertIn(
+            "| Already local | 2 | 183.0 / 183.0 | 181.0 / 181.0 | 2 | 0 |", result
+        )
+
+    def test_full_clone_report_uses_median_including_checkout(self):
+        samples = [
+            {
+                "head": "abc",
+                "bytes": 2**30,
+                "transfer": {
+                    "wall_ms": ms,
+                    "receive_ms": 100,
+                    "git_size": "1.00 MiB",
+                    "total_bytes": 2**20,
+                    "git_mib_per_s": 10,
+                },
+            }
+            for ms in (8000, 3000, 2000)
+        ]
+        text = report.render([{"case": "full-clones", "runs": samples}])
+        self.assertIn("| Median |  | 3.00 s | 1.00 GiB |", text)
+
+    def test_changed_status_reports_clients_and_both_timings(self):
+        clients = ("git", "partial", "eden")
+        condition = {
+            "files": 10,
+            "directories": 1,
+            "top_level": 1,
+            "layout": "clustered",
+        }
+        data = {
+            "case": "status-changes",
+            "rounds": 1,
+            "revision": "abc",
+            "edits": [condition],
+        }
+        for key in clients:
+            data[key] = {"clean": [5, 7]}
+            condition[key] = {
+                "after_edits": [1, 3],
+                "repeat": [4, 6],
+                "watch_sync": [1, 1],
+            }
+        result = report.render([data])
+        for label in ("Full Git", "Partial Git", "EdenFS"):
+            self.assertIn(
+                f"| {label} | 1.0 | 2.0 / 3.0 | 5.0 / 6.0 | 1.0 / 1.0 |", result
+            )
+        data["fuse"] = {"ignore_read_warnings": 2}
+        self.assertIn("2 ignore-file read warnings", report.render([data]))
+
     def test_backing_medians_exclude_depth_check_and_do_not_add_receive_time(self):
         rows = []
         for clone, mount, rate in [(5000, 2000, 3), (4000, 4000, 2), (8000, 1000, 1)]:

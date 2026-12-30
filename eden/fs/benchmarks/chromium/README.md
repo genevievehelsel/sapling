@@ -76,6 +76,53 @@ python3 run.py "$HOME/chromium-suite" \
 * Use `--rounds 1` for a short functional check. The default is ten round
   trips per distance and twenty warm status samples per condition.
 
+## Compare Git clones that keep history
+
+Use a separate results directory for each Git mode. Both commands below
+materialize all current files, measure status with Watchman and time a
+direct jump back 10,000 commits. The `switch` case then starts in an
+independent working tree and visits the four distances in increasing order.
+
+```sh
+python3 run.py "$HOME/chromium-partial" full switch --git-mode partial
+python3 run.py "$HOME/chromium-main" full switch --git-mode single-branch
+```
+
+| Git mode | Initial checkout | Older revisions |
+|---|---|---|
+| Default `full` | Normal branch selection | File contents available locally |
+| `partial` | `--filter=blob:none --revision=<pinned-commit>` | Full ancestry, missing blobs fetched on demand |
+| `single-branch` | `--single-branch --branch main` | Full history of main including file contents |
+
+The [revision pin](https://git-scm.com/docs/git-clone) leaves partial Git
+on a detached HEAD. The partial case saves a copy of the fresh Git store
+before any history probes can download older versions. The single-branch
+case shares the local object store. Leave the `full` directory in place.
+The runner checks for missing objects with lazy fetching disabled and
+verifies file contents against their object IDs after switching. Pack
+growth measures compressed files on disk, excluding network overhead.
+
+EdenFS keeps the history of main and defers file contents in both cases.
+For a different comparison that limits both clients to one commit, run
+the `depth` case. That checkout cannot perform the historical jumps.
+
+To include cold first builds with history, prepare `DEPS_SRC` as above.
+Use the following commands **only on a dedicated test host** because
+`--cold-build` drops caches for the whole machine.
+
+```sh
+python3 run.py "$HOME/chromium-partial" build --git-mode partial \
+  --deps-src "$DEPS_SRC" --build-order eden-first --build-pairs 2 --cold-build
+python3 run.py "$HOME/chromium-main" build --git-mode single-branch \
+  --deps-src "$DEPS_SRC" --build-order eden-first --build-pairs 2 --cold-build
+```
+
+With either mode the runner fetches the pinned build helpers from the
+Chromium fork and retains history on both clients. Without a mode the
+build uses depth one. Run `full` first to avoid downloading Chromium
+again for every Git working tree. Budget roughly 220 GiB for both
+sequences together, plus the separate dependency checkout.
+
 ## Compare first builds in both orders
 
 One build pair compiles `base_unittests` once per client. The default is
@@ -148,6 +195,39 @@ timing bias. Neither establishes the size of the cache effect by itself.
   test names. It does not run the unit tests.
 
 ## Reference environment and cleanup
+
+### Kernel behavior
+
+Check the `kernel` and `fuse` fields in the JSON. On Linux
+`7.0.0-44-generic`, this [EdenFS revision](../../inodes/FuseDispatcherImpl.cpp)
+forced the negative directory entry lifetime to zero. Repeated probes of
+the same missing header can each cause a FUSE lookup. The kernel can
+independently suppress repeated open requests when the mount negotiates
+`NO_OPEN_SUPPORT`. Compare these settings before attributing differences
+between machines to the checkout type.
+
+For example, if a header exists only in the third include directory,
+the compiler may first check two paths that do not exist. Separate compiler
+processes can reuse a cached miss. With a zero-second negative entry lifetime,
+each repeated miss can require the kernel to send a request to EdenFS and
+wait for the reply. The lookup happens before a file can be opened.
+
+To isolate this cost outside any timed builds, leave an EdenFS checkout
+mounted and point `GIT_SRC` and `EDEN_SRC` at Chromium source roots.
+
+```sh
+cc -std=c11 -O2 lookup.c -o lookup
+./lookup "$GIT_SRC/base" "$EDEN_SRC/base" > lookup.csv
+```
+
+The Linux probe holds the parent directories open, warms both names and
+rotates through native and EdenFS `fstatat` calls on an existing and a
+missing name. Divide each batch's elapsed nanoseconds by its probe count
+and take the median across batches. This isolates repeated path checks.
+It cannot tell you how much faster a particular build would be on a
+different kernel.
+
+### Reference setup
 
 The reference host ran Ubuntu 26.04, Git 2.53.0, Watchman 20261226.174613.0
 and [Sapling and EdenFS at 0cbfd268bda2](https://github.com/meta/sapling/tree/0cbfd268bda2c9389958c1b857d3771e56968552).

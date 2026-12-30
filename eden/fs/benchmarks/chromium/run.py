@@ -157,21 +157,55 @@ def sparse_checkout(src, paths, cone):
     run(src, "git", "checkout", "--quiet", "--detach", BASE)
 
 
-def git_checkout(root, case, row, paths, source):
+def history_checkout(root, row, source, mode):
+    """Keep the measured partial clone's first switch out of later trials."""
     src = root / "src"
-    if case in ("full", "switch"):
-        args = ["--shared", source] if source else [UPSTREAM]
-        row["fetch"], _ = timed(run, root, "git", "clone", "-n", *args, "src")
-        row["checkout"], _ = timed(
-            run, src, "git", "checkout", "--quiet", "--detach", BASE
-        )
+    if mode == "partial" and source:
+        src.mkdir()
+        run(root, "cp", "-a", "--reflink=auto", source, src / ".git")
+        run(src, "git", "--no-lazy-fetch", "checkout-index", "--all", "--index")
+        return
+
+    flags = []
+    if mode == "partial":
+        flags = ["--filter=blob:none", f"--revision={BASE}"]
+    elif mode == "single-branch":
+        flags = ["--single-branch", "--branch", "main"]
+    if source:
+        flags.append("--shared")
+    row["fetch"], _ = timed(
+        run, root, "git", "clone", "-n", *flags, source or UPSTREAM, "src"
+    )
+    row["checkout"], _ = timed(run, src, "git", "checkout", "--quiet", "--detach", BASE)
+
+
+def git_checkout(root, case, row, paths, source, mode=None):
+    src = root / "src"
+    if case in ("full", "switch") or (case == "build" and mode):
+        history_checkout(root, row, source, mode)
+        if case == "build":
+            # Fetch only the build helper delta from the pinned Chromium fork.
+            run(src, "git", "remote", "set-url", "origin", FORK)
+            flags = ["--filter=blob:none"] if mode == "partial" else []
+            run(
+                src,
+                "git",
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                f"--negotiation-tip={BASE}",
+                *flags,
+                "origin",
+                BUILD,
+            )
+            run(src, "git", "switch", "--quiet", "--detach", BUILD)
     elif case in ("depth", "build"):
         url, rev = (FORK, BUILD) if case == "build" else (UPSTREAM, BASE)
         row["clone"], _ = timed(
             run, root, "git", "clone", "--depth=1", f"--revision={rev}", url, "src"
         )
     else:
-        mode = (
+        filter_flags = (
             ["--filter=tree:0"]
             if case == "history"
             else ["--depth=1", "--filter=blob:none"]
@@ -182,7 +216,7 @@ def git_checkout(root, case, row, paths, source):
             "git",
             "clone",
             "-n",
-            *mode,
+            *filter_flags,
             f"--revision={BASE}",
             UPSTREAM,
             "src",
@@ -191,13 +225,17 @@ def git_checkout(root, case, row, paths, source):
             row["trees"], _ = timed(fetch_trees, src, UPSTREAM)
         row["checkout"], _ = timed(sparse_checkout, src, paths, case == "cone")
     row["bytes"] = disk(src)
+    if case == "full" and mode == "partial":
+        # Save before the direct jump downloads historical blobs. Do not
+        # include the copy in the checkout time or size.
+        run(root, "cp", "-a", "--reflink=auto", src / ".git", root / "seed.git")
     check(
         run(src, "git", "rev-parse", "HEAD") == (BUILD if case == "build" else BASE),
         "Git revision mismatch",
     )
 
 
-def eden_checkout(root, case, row, stack):
+def eden_checkout(root, case, row, stack, history_build=False):
     backing = root / "backing"
     store = backing / ".sl/store/git"
     home = root / "home"
@@ -237,6 +275,8 @@ def eden_checkout(root, case, row, stack):
                 root / "hgcache",
             )
         option = "git.filter=tree:0" if case == "history" else "git.depth=1"
+        if history_build:
+            option = "git.filter=blob:none"
         # Request only the pinned commit, without adding the moving main tip.
         row["fetch"], _ = timed(
             run,
@@ -501,14 +541,49 @@ def readback(roots, store, older, current, previous):
     return result
 
 
-def switches(roots, store, paths, rounds, data):
+def snapshot_probe(git, row):
+    """Count the older snapshot's unique content without fetching it."""
+
+    def blobs(rev):
+        output = run(
+            git,
+            "git",
+            "--no-lazy-fetch",
+            "ls-tree",
+            "-r",
+            "--format=%(objecttype) %(objectname)",
+            rev,
+        )
+        return {line[5:] for line in output.splitlines() if line.startswith("blob ")}
+
+    current = blobs(BASE)
+    older = blobs(JUMPS[-1][1]) - current
+    check(local(git, current) == len(current), "Incomplete current snapshot")
+    row.update(
+        commits=int(run(git, "git", "--no-lazy-fetch", "rev-list", "--count", BASE)),
+        remote_branches=run(
+            git, "git", "for-each-ref", "--format=%(refname)", "refs/remotes"
+        ).splitlines(),
+        tags=len(run(git, "git", "tag", "--list").splitlines()),
+        current_blobs=len(current),
+        historical_blobs=len(older),
+        historical_missing=len(older) - local(git, older),
+    )
+
+
+def pack_bytes(git):
+    return sum(p.stat().st_size for p in (git / ".git/objects/pack").glob("*.pack"))
+
+
+def switches(roots, store, paths, rounds, data, *, direct=False):
     git, eden = roots.values()
     for client, src in roots.items():
         status(src, client)
-    current = inventory(git, BASE, paths)
+    current = {} if direct else inventory(git, BASE, paths)
     check(len(current) == len(paths), "Missing working set at base")
     data["switches"] = []
-    for index, (distance, older, path) in enumerate(JUMPS + JUMPS[-1:]):
+    jumps = JUMPS[-1:] if direct else JUMPS + JUMPS[-1:]
+    for index, (distance, older, path) in enumerate(jumps):
         active = index == len(JUMPS)
         if active:
             data["initial_prefetch"] = prefetch(eden, paths)
@@ -521,14 +596,24 @@ def switches(roots, store, paths, rounds, data):
             run(git, "git", "rev-parse", f"{BASE}~{distance}") == older,
             "Unexpected first-parent history",
         )
-        changes = run(git, "git", "diff", "--raw", "--no-renames", BASE, older)
-        count = sum(
-            "160000" not in line.lstrip(":").split()[:2]
-            for line in changes.splitlines()
+        changes = run(
+            git,
+            "git",
+            "--no-lazy-fetch",
+            "diff",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            BASE,
+            older,
         )
+        changed = [line.lstrip(":").split()[:4] for line in changes.splitlines()]
+        changed = [entry for entry in changed if "160000" not in entry[:2]]
+        destinations = {e[3] for e in changed if e[1] != "000000"}
         case = {
             "distance": distance,
-            "changed": count,
+            "changed": len(changed),
+            "git_missing": len(destinations) - local(git, destinations),
             "older": older,
             "path": path,
             "active": active,
@@ -536,25 +621,35 @@ def switches(roots, store, paths, rounds, data):
             "eden": [],
         }
         data["switches"].append(case)
-        expected = {}
-        for rev in (older, BASE):
-            oid = run(git, "git", "rev-parse", f"{rev}:{path}")
-            blob = subprocess.check_output(["git", "cat-file", "blob", oid], cwd=git)
-            expected[rev] = oid, blob
+        # Reading a reference blob before timing would warm up partial Git.
+        expected = {
+            rev: run(git, "git", "--no-lazy-fetch", "rev-parse", f"{rev}:{path}")
+            for rev in (older, BASE)
+        }
+        before = pack_bytes(git)
         for i in range(rounds + 1):
             reverse = (i + (1 if active else index)) % 2
             for client in reversed(CLIENTS) if reverse else CLIENTS:
                 src = roots[client]
                 for rev in (older, BASE):
                     ms = move(src, client, rev)
-                    oid, expected_bytes = expected[rev]
+                    oid = expected[rev]
                     repo = git if client == "git" else store
                     present = bool(local(repo, [oid]))
                     delay, content = timed((src / path).read_bytes)
+                    blob = hashlib.sha1(
+                        f"blob {len(content)}\0".encode() + content
+                    ).hexdigest()
                     check(
-                        content == expected_bytes and local(repo, [oid]) == 1,
+                        blob == oid and local(repo, [oid]) == 1,
                         f"Incorrect read at {rev}",
                     )
+                    if client == "git" and i == 0 and rev == older:
+                        case["git_pack_growth"] = pack_bytes(git) - before
+                        check(
+                            local(git, destinations) == len(destinations),
+                            "Missing Git blobs after switching",
+                        )
                     case[client].append(
                         {
                             "switch": ms,
@@ -568,6 +663,8 @@ def switches(roots, store, paths, rounds, data):
                 # At the older revision, sl status downloads .gitmodules.
                 # Check cleanliness only after returning to the starting point.
                 status(src, client)
+    if direct:
+        return
     previous = inventory(git, older, paths)
     data["readback"] = readback(roots, store, older, current, previous)
 
@@ -706,8 +803,27 @@ def builds(roots, deps, data, order, cold, stack):
     )
 
 
+def fuse_stats(root, counts):
+    keys = ("lookup", "getattr", "read", "open", "opendir")
+    stats = {
+        f"fuse.{name}_us.count": counts.get(f"fuse.{name}_us.count") for name in keys
+    }
+    stats["fuse.open_failure.sum"] = counts.get("fuse.open_failure.sum")
+    log = root / "state/logs/edenfs.log"
+    if log.is_file():
+        with log.open(errors="replace") as lines:
+            for line in lines:
+                if "Speaking fuse protocol kernel=" in line and ", want=" in line:
+                    stats["wanted"] = line.split(", want=")[-1].split()
+                if "Mitigate kernel INVAL_ENTRY bug. Negative dentry TTL=0." in line:
+                    stats["negative_ttl_mitigation"] = True
+    return stats
+
+
 def benchmark(root, case, args, order=CLIENTS):
+    mode = args.git_mode
     data = {
+        "git_mode": mode,
         "started": datetime.now(UTC).isoformat(),
         "case": case,
         "revision": BUILD if case == "build" else BASE,
@@ -734,13 +850,25 @@ def benchmark(root, case, args, order=CLIENTS):
     git, eden = roots.values()
     with ExitStack() as stack:
         source = args.git_source if case == "switch" else None
-        if case == "switch" and not source and (root.parent / "full.json").is_file():
-            source = root.parent / "full/git/src"
+        full = args.output.resolve() / "full.json"
+        if (
+            (case == "switch" or (case == "build" and mode))
+            and not source
+            and full.is_file()
+        ):
+            check(
+                json.loads(full.read_text()).get("git_mode") == mode,
+                "Use a separate results directory per Git mode",
+            )
+            source = (
+                full.parent / "full/git" / ("seed.git" if mode == "partial" else "src")
+            )
         print(f"{case}: preparing Git", flush=True)
-        git_checkout(git.parent, case, data["git"], paths, source)
+        git_checkout(git.parent, case, data["git"], paths, source, mode)
         print(f"{case}: preparing EdenFS", flush=True)
-        store = eden_checkout(eden.parent, case, data["eden"], stack)
-        shallow = case in ("paths", "depth", "cone", "build")
+        history_build = case == "build" and bool(mode)
+        store = eden_checkout(eden.parent, case, data["eden"], stack, history_build)
+        shallow = case in ("paths", "depth", "cone", "build") and not history_build
         for repo in (git, store):
             flag = run(repo, "git", "rev-parse", "--is-shallow-repository")
             check(flag == str(shallow).lower(), f"Unexpected history depth in {repo}")
@@ -763,9 +891,28 @@ def benchmark(root, case, args, order=CLIENTS):
         if case == "switch":
             switches(roots, store, paths, args.rounds, data)
         elif case == "build":
+            if mode:
+                ids = inventory(
+                    git,
+                    BUILD,
+                    (git / "tools/linux/edenfs/base_unittests.txt")
+                    .read_text()
+                    .splitlines(),
+                )
+                check(
+                    len(set(ids.values())) == 8839 and local(git, ids.values()) == 8839,
+                    "Git build checkout lacks profile blobs",
+                )
+                data["eden"]["local_before_build"] = local(store, ids.values())
+                before = pack_bytes(git)
             builds(roots, args.deps_src, data, order, args.cold_build, stack)
+            if mode:
+                data["git"]["build_pack_growth"] = pack_bytes(git) - before
         else:
             statuses(case, roots, data, args.rounds)
+            if case == "full" and mode:
+                snapshot_probe(git, data["git"])
+                switches(roots, store, [], 0, data, direct=True)
         counts = json.loads(
             run(eden, "edenfsctl", "debug", "thrift", "--json", "getCounters")
         )
@@ -774,6 +921,7 @@ def benchmark(root, case, args, order=CLIENTS):
             for k, v in counts.items()
             if k.startswith("store.sapling.") and k.endswith(".sum")
         }
+        data["fuse"] = fuse_stats(eden.parent, counts)
     return data
 
 
@@ -796,13 +944,23 @@ def build_pairs(root, args):
                 pairs[0]["sha256"] == sample["sha256"], "Binaries differ between pairs"
             )
         pairs.append(sample)
-    return {"case": "build", "revision": BUILD, "pairs": pairs}
+    return {
+        "case": "build",
+        "revision": BUILD,
+        "git_mode": pairs[0].get("git_mode"),
+        "pairs": pairs,
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="directory for trials and results")
     parser.add_argument("cases", nargs="+", choices=(*CASES, "report"))
+    parser.add_argument(
+        "--git-mode",
+        choices=("partial", "single-branch"),
+        help="full-history Git variant for full, switch and build",
+    )
     parser.add_argument(
         "--rounds", type=int, default=10, help="round trips per distance"
     )
@@ -835,6 +993,10 @@ def main():
     output = args.output.resolve()
     if args.rounds < 1:
         parser.error("rounds must be positive")
+    if args.git_mode and (
+        args.git_source or set(args.cases) - {"full", "switch", "build", "report"}
+    ):
+        parser.error("--git-mode uses its own source for full, switch and build")
     if args.build_pairs < 1:
         parser.error("build-pairs must be positive")
     if args.cold_build and "build" not in args.cases:

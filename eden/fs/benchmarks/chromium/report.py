@@ -113,6 +113,22 @@ def render(results):
         case = data["case"]
         sections.append(f"## {TITLES[case]}")
         sections.append(f"Chromium `{data['revision']}`")
+        if data.get("git_mode"):
+            flags = (
+                "--filter=blob:none"
+                if data["git_mode"] == "partial"
+                else "--single-branch --branch main"
+            )
+            sections.append(f"Git uses `{flags}`. Both clients keep commit history.")
+        trial = data.get("pairs", [data])[0]
+        if trial.get("git_version") and trial.get("kernel"):
+            version = trial["git_version"].removeprefix("git version ")
+            sections.append(f"Git `{version}` · Linux `{trial['kernel']}`")
+        if trial.get("fuse", {}).get("negative_ttl_mitigation"):
+            sections.append(
+                f"On Linux `{trial['kernel']}`, EdenFS disabled caching for missing names. "
+                "Repeated attempts to find a missing header can require a new lookup each time."
+            )
         if case == "switch":
             sections.append(
                 f"Each median covers {2 * data['rounds']} switches, excluding the initial round trip."
@@ -128,6 +144,32 @@ def render(results):
                 f"{data['paths']:,} paths, {data['blobs']:,} distinct Git blobs."
             )
         sections.append(checkout(data, pair[:1] if case == "bootstrap" else pair))
+        if case == "full" and "switches" in data:
+            row = data["git"]
+            jump = data["switches"][0]
+            sections.append(
+                f"### Direct first switch back {jump['distance']:,} commits"
+            )
+            sections.append(
+                f"Git had {row['commits']:,} commits and {row['current_blobs']:,} distinct current blobs. "
+                f"Of {row['historical_blobs']:,} blobs unique to the older snapshot, "
+                f"{row['historical_missing']:,} were absent before the switch. "
+                f"Git pack growth was {jump['git_pack_growth'] / 2**20:.2f} MiB."
+            )
+            rows = []
+            for key, label in (("git", "Git"), ("eden", "EdenFS")):
+                backward, forward = jump[key]
+                rows.append(
+                    [
+                        label,
+                        seconds(backward["switch"]),
+                        f"{backward['read']:.3f} ms",
+                        seconds(forward["switch"]),
+                    ]
+                )
+            sections.append(
+                table(["Client", "Switch back", "First read", "Return"], rows)
+            )
         if case == "bootstrap":
             row = data["git"]
             sections.append(
@@ -173,6 +215,11 @@ def switch_tables(data):
         sections.append(
             f"### {change['distance']:,} {unit}, {change['changed']:,} changed paths{suffix}"
         )
+        if "git_missing" in change:
+            sections.append(
+                f"Git lacked {change['git_missing']:,} destination blobs before this jump. "
+                f"Pack growth was {change['git_pack_growth'] / 2**20:.2f} MiB."
+            )
         rows = []
         medians = {}
         for key, name in (("git", "Git"), ("eden", "EdenFS")):

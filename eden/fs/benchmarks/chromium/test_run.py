@@ -18,7 +18,7 @@ import run
 class WorkloadTest(unittest.TestCase):
     def make_repo(self, root, files):
         repo = root / "repo"
-        run.run(root, "git", "init", "-q", repo)
+        run.run(root, "git", "init", "-q", "-b", "main", repo)
         for name in files:
             (repo / name).parent.mkdir(parents=True, exist_ok=True)
             (repo / name).write_text(name)
@@ -64,6 +64,50 @@ class WorkloadTest(unittest.TestCase):
     def test_cones_keep_only_leaf_directories(self):
         paths = ["root", "a/b", "a/c/d", "a/cc/e", "a/c/f", "ab/test"]
         self.assertEqual(run.cone_dirs(paths), ["a/c", "a/cc", "ab"])
+
+    def test_git_modes_fetch_old_content_at_different_times(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, older = self.make_repo(root, ["file"])
+            run.run(repo, "git", "config", "uploadpack.allowFilter", "true")
+            run.run(repo, "git", "branch", "unrelated")
+            (repo / "file").write_text("new")
+            run.run(
+                repo,
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-qam",
+                "Update fixture",
+            )
+            base = run.run(repo, "git", "rev-parse", "HEAD")
+            # File transport exercises real Git filtering without a network.
+            with (
+                patch.object(run, "UPSTREAM", repo.as_uri()),
+                patch.object(run, "BASE", base),
+                patch.object(run, "JUMPS", [(1, older, "file")]),
+                patch.object(run, "disk", return_value=0),
+            ):
+                for mode in ("partial", "single-branch"):
+                    trial = root / mode
+                    trial.mkdir()
+                    row = {}
+                    run.git_checkout(trial, "switch", row, None, None, mode)
+                    src = trial / "src"
+                    run.snapshot_probe(src, row)
+                    self.assertEqual(row["commits"], 2)
+                    refs = [] if mode == "partial" else ["refs/remotes/origin/main"]
+                    self.assertEqual(row["remote_branches"], refs)
+                    self.assertEqual(row["historical_missing"], int(mode == "partial"))
+                    self.assertNotIn("unrelated", run.run(src, "git", "branch", "-r"))
+                    self.assertEqual((src / "file").read_text(), "new")
+                    run.move(src, "git", older)
+                    self.assertEqual((src / "file").read_text(), "file")
+                    run.snapshot_probe(src, row)
+                    self.assertEqual(row["historical_missing"], 0)
 
     def test_literal_patterns(self):
         self.assertEqual(
@@ -177,6 +221,45 @@ class BuildTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
+    def test_direct_jump_and_kernel_note(self):
+        jump = [{"switch": 350, "read": 2}, {"switch": 100, "read": 1}]
+        row = {
+            "clone": 3000,
+            "bytes": 200,
+            "commits": 2,
+            "current_blobs": 1,
+            "historical_blobs": 1,
+            "historical_missing": 1,
+        }
+        data = {
+            "case": "full",
+            "revision": "abc",
+            "git_mode": "partial",
+            "git": row,
+            "eden": row,
+            "kernel": "test",
+            "git_version": "git version test-git",
+            "switches": [
+                {"distance": 10000, "git_pack_growth": 2**20, "git": jump, "eden": jump}
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "state/logs/edenfs.log"
+            log.parent.mkdir(parents=True)
+            log.write_text(
+                "Speaking fuse protocol kernel=7.45, want=NO_OPEN_SUPPORT\n"
+                "Mitigate kernel INVAL_ENTRY bug. Negative dentry TTL=0.\n"
+            )
+            data["fuse"] = run.fuse_stats(root, {"fuse.open_us.count": 1})
+        self.assertEqual(data["fuse"]["wanted"], ["NO_OPEN_SUPPORT"])
+        self.assertEqual(data["fuse"]["fuse.open_us.count"], 1)
+        text = report.render([data])
+        self.assertIn("disabled caching for missing names", text)
+        self.assertIn("Git `test-git` · Linux `test`", text)
+        self.assertIn("Direct first switch back 10,000 commits", text)
+        self.assertIn("Git pack growth was 1.00 MiB", text)
+
     def test_build_order_cache_policy_and_legacy_report(self):
         sample = {
             "case": "build",

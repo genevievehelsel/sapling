@@ -41,10 +41,12 @@ from the JSON files alone. Use a new directory to repeat a case.
 | `switch` | Four first-parent jumps, first reads, repeated switches and working-set readback |
 | `bootstrap` | Git-only source checkout from Google's prepacked Chromium mirror |
 | `build` | First local build of `base_unittests`, including EdenFS prefetch |
+| `git-partial-variants` | Partial Git metadata and checkout separately, for all branches and for one commit |
+| `eden-transfers` | Repeated Sapling backing downloads, EdenFS mounts and a depth-one flag check |
 
 **Budget for the full suite.** A full Git clone alone used about 73 GiB
 and took nearly an hour on the reference host. Allow several hours and
-roughly 150 GiB for the combined trials, plus space for the dependency
+roughly 150 GiB for the original cases below, plus space for the dependency
 checkout. The harness runs the requested cases sequentially and retains
 kernel caches by default. Keep the machine idle during comparisons.
 
@@ -75,6 +77,45 @@ python3 run.py "$HOME/chromium-suite" \
   new backing store with history.
 * Use `--rounds 1` for a short functional check. The default is ten round
   trips per distance and twenty warm status samples per condition.
+
+## Reproduce the download and partial checkout tables
+
+Run these two cases in a fresh output directory. Allow roughly 40 GiB
+for both with the default three backing clones. They use GNU time
+(`/usr/bin/time`) and util-linux `script` on Linux. Neither requires
+Watchman or Chromium build dependencies. The Git-only case also works
+without Sapling or EdenFS.
+
+```sh
+results="$HOME/chromium-transfers"
+python3 run.py "$results" git-partial-variants eden-transfers
+cat "$results/report.md"
+```
+
+* **`git-partial-variants`** uses `--filter=blob:none --no-checkout` with
+  Git's usual branch and tag selection, then repeats with `--depth=1`
+  and the pinned revision. It measures metadata time and disk use before
+  checkout. It then checks out the same revision in both clones and
+  verifies that every current blob is local with lazy fetching disabled.
+  This separates the time to obtain metadata from the time to make the
+  whole working tree available offline. The earlier `--git-mode partial`
+  fetches only the ancestry of the pinned commit.
+* **`eden-transfers`** runs `sl clone --git -U --config git.shallow=true`
+  three times in new directories and measures each private mount at the
+  pinned commit. The runner verifies that each fetch used `blob:none`
+  and retained history. A separate clone adds `--config git.depth=1` and
+  verifies that Git received both flags and kept one reachable commit.
+  The depth check is excluded from the medians. Use `--transfer-runs 1`
+  for a shorter run. The status and switch option `--rounds` has no effect
+  on these cases.
+
+The JSON files are `git-partial-variants.json` and `eden-transfers.json`.
+The transfer records pair Git's final `Receiving objects` rate in MiB/s
+with the Trace2 byte count and elapsed receive time. The receive phase
+is part of the command's wall time. It excludes protocol overhead and
+local index files. Git can truncate the displayed GiB figure. The runner
+checks the byte count against the new pack and discards temporary raw
+traces, which may contain private paths. Each median uses its own column.
 
 ## Compare Git clones that keep history
 

@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from report import render
+from transfer import measure
 
 UPSTREAM = "https://github.com/chromium/chromium.git"
 FORK = "https://github.com/genevievehelsel/chromium.git"
@@ -27,7 +28,18 @@ BUILD = "6d99440702f52e0a4bc0a443c010df327f7c6d16"
 PROFILE_BLOB = "522af35c5fc79548c80ea455e11aa4781f97118d"
 DEPS_BLOB = "ef60d93564fdf7dc1cb29b143b6c103c5c91bb3c"
 CLIENTS = ("git", "eden")
-CASES = ("depth", "full", "paths", "cone", "history", "switch", "bootstrap", "build")
+TRANSFER_CASES = ("git-partial-variants", "eden-transfers")
+CASES = (
+    "depth",
+    "full",
+    "paths",
+    "cone",
+    "history",
+    "switch",
+    "bootstrap",
+    "build",
+    *TRANSFER_CASES,
+)
 TUNED = """[blobcache]
 cache-size = "134217728"
 [treecache]
@@ -246,7 +258,11 @@ def eden_checkout(root, case, row, stack, history_build=False):
     url, rev = (FORK, BUILD) if case == "build" else (UPSTREAM, BASE)
     tuned = case in ("paths", "cone", "history", "build")
     (home / ".edenrc").write_text(TUNED if tuned else "")
-    if case in ("full", "switch"):
+    if case == "eden-transfers":
+        row["transfer"] = sapling_transfer(root, store, depth_one=False)
+        row["fetch"] = row["transfer"]["wall_ms"]
+        row["backing_bytes"] = disk(backing)
+    elif case in ("full", "switch"):
         row["fetch"], _ = timed(
             run,
             root,
@@ -541,23 +557,23 @@ def readback(roots, store, older, current, previous):
     return result
 
 
+def snapshot_blobs(git, rev):
+    output = run(
+        git,
+        "git",
+        "--no-lazy-fetch",
+        "ls-tree",
+        "-r",
+        "--format=%(objecttype) %(objectname)",
+        rev,
+    )
+    return [line[5:] for line in output.splitlines() if line.startswith("blob ")]
+
+
 def snapshot_probe(git, row):
     """Count the older snapshot's unique content without fetching it."""
-
-    def blobs(rev):
-        output = run(
-            git,
-            "git",
-            "--no-lazy-fetch",
-            "ls-tree",
-            "-r",
-            "--format=%(objecttype) %(objectname)",
-            rev,
-        )
-        return {line[5:] for line in output.splitlines() if line.startswith("blob ")}
-
-    current = blobs(BASE)
-    older = blobs(JUMPS[-1][1]) - current
+    current = set(snapshot_blobs(git, BASE))
+    older = set(snapshot_blobs(git, JUMPS[-1][1])) - current
     check(local(git, current) == len(current), "Incomplete current snapshot")
     row.update(
         commits=int(run(git, "git", "--no-lazy-fetch", "rev-list", "--count", BASE)),
@@ -820,6 +836,160 @@ def fuse_stats(root, counts):
     return stats
 
 
+def check_transfer_store(store, depth_one):
+    check(
+        not os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES"),
+        "Unexpected environment alternates",
+    )
+    check(not (store / "objects/info/alternates").exists(), "Unexpected shared objects")
+    shallow = run(store, "git", "rev-parse", "--is-shallow-repository")
+    check(shallow == str(depth_one).lower(), f"Unexpected history depth in {store}")
+
+
+def partial_transfers(root, depth_one):
+    root.mkdir()
+    src = root / "src"
+    store = src / ".git"
+    flags = ["--depth=1", f"--revision={BASE}"] if depth_one else []
+    advertised = {}
+    if not depth_one:
+        for line in run(root, "git", "ls-remote", "--heads", UPSTREAM).splitlines():
+            tip, name = line.split()
+            advertised[name.removeprefix("refs/heads/")] = tip
+    clone = measure(
+        root,
+        store,
+        "git",
+        "clone",
+        "--progress",
+        "--filter=blob:none",
+        "--no-checkout",
+        *flags,
+        UPSTREAM,
+        "src",
+    )
+    metadata_bytes = disk(store)
+    check_transfer_store(store, depth_one)
+    check(
+        run(src, "git", "config", "--get", "remote.origin.partialclonefilter")
+        == "blob:none",
+        "Git did not use the requested partial clone filter",
+    )
+    check(local(src, [f"{BASE}:README.md"]) == 0, "File content was already present")
+    checkout = measure(src, store, "git", "checkout", "--progress", "--detach", BASE)
+    total_bytes = disk(src)
+    check(run(src, "git", "rev-parse", "HEAD") == BASE, "Git revision mismatch")
+    branches = {}
+    refs = run(
+        src,
+        "git",
+        "for-each-ref",
+        "--format=%(objectname) %(refname:strip=3) %(symref)",
+        "refs/remotes/origin",
+    )
+    for line in refs.splitlines():
+        parts = line.split()
+        if len(parts) == 2:  # Exclude the symbolic origin/HEAD.
+            branches[parts[1]] = parts[0]
+    if not depth_one:
+        check(
+            run(src, "git", "config", "remote.origin.fetch")
+            == "+refs/heads/*:refs/remotes/origin/*",
+            "Expected the all-branches refspec",
+        )
+    commits = int(
+        run(src, "git", "--no-lazy-fetch", "rev-list", "--count", "--all", "HEAD")
+    )
+    check(not depth_one or commits == 1, "Expected a single commit")
+    blobs = snapshot_blobs(src, BASE)
+    distinct = set(blobs)
+    check(local(src, distinct) == len(distinct), "Missing current file contents")
+    check(
+        not run(src, "git", "--no-lazy-fetch", "status", "--porcelain"),
+        "Dirty checkout",
+    )
+    return {
+        "clone": clone,
+        "checkout": checkout,
+        "metadata_bytes": metadata_bytes,
+        "bytes": total_bytes,
+        "total_ms": clone["wall_ms"] + checkout["wall_ms"],
+        "remote_branches": len(branches),
+        "advertised_branches": len(advertised),
+        "matching_remote_tips": sum(
+            branches.get(k) == v for k, v in advertised.items()
+        ),
+        "tags": len(run(src, "git", "tag", "--list").splitlines()),
+        "commits": commits,
+        "pinned_commits": int(
+            run(src, "git", "--no-lazy-fetch", "rev-list", "--count", BASE)
+        ),
+        "main": branches.get("main"),
+        "current_files": len(blobs),
+        "current_blobs": len(distinct),
+        "offline": offline(src),
+    }
+
+
+def sapling_transfer(root, store, depth_one):
+    flags = ["--config", "git.depth=1"] if depth_one else []
+    sample = measure(
+        root,
+        store,
+        "sl",
+        "clone",
+        "--git",
+        "-U",
+        "--config",
+        "git.shallow=true",
+        *flags,
+        UPSTREAM,
+        "backing",
+    )
+    check_transfer_store(store, depth_one)
+    expected = {"--filter=blob:none"}
+    if depth_one:
+        expected.add("--depth=1")
+    check(set(sample["fetch_flags"]) == expected, "Unexpected Sapling fetch flags")
+    sample["main"] = run(store, "git", "rev-parse", "refs/remotes/remote/main")
+    return sample
+
+
+def eden_transfers(root, count):
+    rows = []
+    for i in range(1, count + 1):
+        print(f"Backing clone {i} of {count}", flush=True)
+        trial = root / f"run-{i}"
+        trial.mkdir()
+        row = {}
+        with ExitStack() as stack:
+            store = eden_checkout(trial, "eden-transfers", row, stack)
+            row["offline"] = offline(store)
+            _, older, path = JUMPS[-1]
+            check(
+                run(store, "git", "--no-lazy-fetch", "cat-file", "-t", older)
+                == "commit",
+                "Missing history in backing store",
+            )
+            row["older_blob_present"] = bool(local(store, [f"{older}:{path}"]))
+            row["total_ms"] = row["fetch"] + row["checkout"]
+        rows.append(row)
+    # This separate flag check is excluded from the full-history medians.
+    trial = root / "depth-check"
+    trial.mkdir()
+    store = trial / "backing/.sl/store/git"
+    depth = sapling_transfer(trial, store, depth_one=True)
+    check(
+        run(store, "git", "--no-lazy-fetch", "rev-list", "--count", depth["main"])
+        == "1",
+        "Depth-one Sapling clone retained extra history",
+    )
+    check(
+        local(store, [f"{depth['main']}:README.md"]) == 0, "Unexpected README contents"
+    )
+    return {"runs": rows, "depth_check": depth}
+
+
 def benchmark(root, case, args, order=CLIENTS):
     mode = args.git_mode
     data = {
@@ -830,12 +1000,18 @@ def benchmark(root, case, args, order=CLIENTS):
         "time_unit": "ms",
         "kernel": platform.release(),
         "git_version": run(root, "git", "--version"),
-        "sapling_version": run(root, "sl", "--version"),
-        "watchman_version": run(root, "watchman", "--version"),
-        "rounds": args.rounds,
-        "git": {},
-        "eden": {},
     }
+    if case == "git-partial-variants":
+        for name in ("all-branches", "depth-one"):
+            print(f"Partial Git clone: {name}", flush=True)
+            data[name] = partial_transfers(root / name, name == "depth-one")
+        return data
+    data["sapling_version"] = run(root, "sl", "--version")
+    if case == "eden-transfers":
+        data.update(eden_transfers(root, args.transfer_runs))
+        return data
+    data.update(rounds=args.rounds, git={}, eden={})
+    data["watchman_version"] = run(root, "watchman", "--version")
     if case == "bootstrap":
         bootstrap(root, data)
         return data
@@ -957,6 +1133,12 @@ def main():
     parser.add_argument("output", type=Path, help="directory for trials and results")
     parser.add_argument("cases", nargs="+", choices=(*CASES, "report"))
     parser.add_argument(
+        "--transfer-runs",
+        type=int,
+        default=3,
+        help="fresh full-history clones for eden-transfers (default: 3)",
+    )
+    parser.add_argument(
         "--git-mode",
         choices=("partial", "single-branch"),
         help="full-history Git variant for full, switch and build",
@@ -993,6 +1175,8 @@ def main():
     output = args.output.resolve()
     if args.rounds < 1:
         parser.error("rounds must be positive")
+    if args.transfer_runs < 1:
+        parser.error("transfer-runs must be positive")
     if args.git_mode and (
         args.git_source or set(args.cases) - {"full", "switch", "build", "report"}
     ):
@@ -1018,10 +1202,11 @@ def main():
     os.environ.update(LC_ALL="C.UTF-8", DEPOT_TOOLS_UPDATE="0", DEPOT_TOOLS_METRICS="0")
     for case in args.cases:
         if case != "report":
-            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-            if hard != resource.RLIM_INFINITY and hard < 131072:
-                parser.error("Increase the hard open-file limit to at least 131072")
-            resource.setrlimit(resource.RLIMIT_NOFILE, (131072, hard))
+            if case != "git-partial-variants":
+                _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                if hard != resource.RLIM_INFINITY and hard < 131072:
+                    parser.error("Increase the hard open-file limit to at least 131072")
+                resource.setrlimit(resource.RLIMIT_NOFILE, (131072, hard))
             root = output / case
             if root.exists() or (output / f"{case}.json").exists():
                 parser.error(f"Use a fresh directory for {case}")

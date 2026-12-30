@@ -77,7 +77,106 @@ TITLES = {
     "switch": "Switch commits",
     "bootstrap": "Git bootstrap from the Google mirror",
     "build": "First build of base_unittests",
+    "git-partial-variants": "Partial Git clones",
+    "eden-transfers": "EdenFS backing clone downloads",
 }
+
+
+def transfer_table(samples):
+    return table(
+        ["Phase", "Received bytes", "Git display", "Git rate", "Receive time"],
+        [
+            (
+                label,
+                f"{s['total_bytes']:,}",
+                s["git_size"],
+                f"{s['git_mib_per_s']:.2f} MiB/s",
+                seconds(s["receive_ms"]),
+            )
+            for label, s in samples
+        ],
+    )
+
+
+def partial_report(data):
+    variants = [
+        ("All branches", data["all-branches"]),
+        ("One commit", data["depth-one"]),
+    ]
+    rows = []
+    phases = []
+    for label, row in variants:
+        rows.append(
+            [
+                label,
+                seconds(row["clone"]["wall_ms"]),
+                size(row["metadata_bytes"]),
+                seconds(row["checkout"]["wall_ms"]),
+                seconds(row["total_ms"]),
+                size(row["bytes"]),
+            ]
+        )
+        phases.extend(
+            [
+                (label + " / metadata", row["clone"]),
+                (label + " / checkout", row["checkout"]),
+            ]
+        )
+    full = data["all-branches"]
+    return [
+        table(
+            ["History", "Metadata", "Metadata disk", "Checkout", "Total", "Total disk"],
+            rows,
+        ),
+        (
+            f"Git fetched {full['remote_branches']:,} branches and {full['tags']:,} tags. "
+            f"{full['matching_remote_tips']:,} of {full['advertised_branches']:,} advertised tips matched. "
+            f"The clone contains {full['commits']:,} commits, including "
+            f"{full['pinned_commits']:,} reachable from the pinned revision."
+        ),
+        (
+            "The metadata-only phase leaves the working tree empty. "
+            f"Both checkouts materialized {full['current_files']:,} files and symlinks "
+            f"representing {full['current_blobs']:,} distinct blobs."
+        ),
+        transfer_table(phases),
+    ]
+
+
+def eden_transfer_report(data):
+    samples = data["runs"]
+    phases = [
+        (f"Run {i} (`{row['transfer']['main'][:12]}`)", row["transfer"])
+        for i, row in enumerate(samples, 1)
+    ]
+    times = [
+        (row["fetch"], row["checkout"], row["total_ms"], row["bytes"])
+        for row in samples
+    ]
+    rows = [[f"Run {i}", *values] for i, values in enumerate(times, 1)]
+    rows.append(["Median", *(median(col) for col in zip(*times))])
+    rate = median(s["git_mib_per_s"] for _, s in phases)
+    received = median(s["total_bytes"] for _, s in phases)
+    duration = median(s["receive_ms"] for _, s in phases)
+    return [
+        (
+            f"Git reported a median rate of **{rate:.2f} MiB/s**. The median "
+            f"pack size was **{size(received)}** and the median receive time "
+            f"was **{seconds(duration)}**."
+        ),
+        transfer_table(phases),
+        table(
+            ["Trial", "Backing clone", "Mount", "Total", "Fresh disk"],
+            [
+                (label, seconds(fetch), seconds(mount), seconds(total), size(disk))
+                for label, fetch, mount, total, disk in rows
+            ],
+        ),
+        (
+            "Each backing clone kept main's history with `blob:none`. The separate depth-one "
+            "check verified one reachable commit with the same filter."
+        ),
+    ]
 
 
 def build_report(data):
@@ -124,6 +223,17 @@ def render(results):
         if trial.get("git_version") and trial.get("kernel"):
             version = trial["git_version"].removeprefix("git version ")
             sections.append(f"Git `{version}` · Linux `{trial['kernel']}`")
+        if case in ("git-partial-variants", "eden-transfers"):
+            sections.extend(
+                partial_report(data)
+                if case == "git-partial-variants"
+                else eden_transfer_report(data)
+            )
+            sections.append(
+                "Git's receive time is part of the wall time. Rates cover "
+                "compressed pack data during receipt, excluding protocol overhead."
+            )
+            continue
         if trial.get("fuse", {}).get("negative_ttl_mitigation"):
             sections.append(
                 f"On Linux `{trial['kernel']}`, EdenFS disabled caching for missing names. "

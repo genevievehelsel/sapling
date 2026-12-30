@@ -3,6 +3,8 @@
 
 """Local tests. No network, Chromium checkout, Watchman or EdenFS required."""
 
+import json
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -13,9 +15,53 @@ from unittest.mock import patch
 
 import report
 import run
+import transfer
 
 
 class WorkloadTest(unittest.TestCase):
+    @unittest.skipUnless(
+        sys.platform == "linux", "requires GNU time and util-linux script"
+    )
+    def test_clone_only_variants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # A tiny pack can fit in Git's first read and omit rate counters.
+            repo, older = self.make_repo(root, ["README.md", *map(str, range(1000))])
+            run.run(repo, "git", "config", "uploadpack.allowFilter", "true")
+            run.run(repo, "git", "branch", "other", older)
+            (repo / "README.md").write_text("updated")
+            run.run(
+                repo,
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-qam",
+                "Update fixture",
+            )
+            rev = run.run(repo, "git", "rev-parse", "HEAD")
+            with (
+                patch.object(run, "BASE", rev),
+                patch.object(run, "UPSTREAM", repo.as_uri()),
+            ):
+                both = run.partial_transfers(root / "both", False)
+                one = run.partial_transfers(root / "one", True)
+            self.assertEqual(both["matching_remote_tips"], 2)
+            self.assertEqual(both["commits"], 2)
+            self.assertEqual(one["commits"], 1)
+            for result in (one, both):
+                self.assertEqual(result["current_files"], 1001)
+                self.assertEqual(
+                    result["total_ms"],
+                    result["clone"]["wall_ms"] + result["checkout"]["wall_ms"],
+                )
+                self.assertTrue(result["offline"][":README.md"])
+                for phase in ("clone", "checkout"):
+                    self.assertGreater(result[phase]["total_bytes"], 0)
+                    self.assertGreater(result[phase]["git_mib_per_s"], 0)
+
     def make_repo(self, root, files):
         repo = root / "repo"
         run.run(root, "git", "init", "-q", "-b", "main", repo)
@@ -220,7 +266,81 @@ class BuildTest(unittest.TestCase):
         )
 
 
+class TransferTest(unittest.TestCase):
+    def test_only_the_matching_receive_phase_is_counted(self):
+        events = [
+            {
+                "event": "start",
+                "time": "2026-01-01T00:00:00Z",
+                "argv": [
+                    "git",
+                    "fetch",
+                    "--filter=blob:none",
+                    "--depth=1",
+                    "private-path",
+                ],
+            },
+            {
+                "event": "region_enter",
+                "label": "Receiving objects",
+                "time": "2026-01-01T00:00:04Z",
+            },
+            {"event": "data", "key": "total_bytes", "value": "1048576"},
+            {"event": "data", "key": "total_objects", "value": "25"},
+            {"event": "data", "key": "total_bytes", "value": "999", "sid": "other"},
+            {"event": "region_leave", "label": "Receiving objects", "t_rel": 2.0},
+            {"event": "data", "key": "total_bytes", "value": "333"},
+        ]
+        for event in events[1:]:
+            event.update(category="progress")
+            event.setdefault("sid", "main")
+        line = "Receiving objects: 100% (25/25), 1.00 MiB | 512.00 KiB/s, done."
+        value = transfer.receive_stats(events, "Receiving objects: 1%\r" + line)
+        self.assertEqual(value["receive_ms"], 2000)
+        self.assertEqual(value["before_receive_ms"], 4000)
+        self.assertEqual(value["git_mib_per_s"], 0.5)
+        self.assertEqual(value["total_bytes"], 2**20)
+        self.assertEqual(value["fetch_flags"], ["--filter=blob:none", "--depth=1"])
+        self.assertNotIn("private-path", json.dumps(value))
+        with self.assertRaisesRegex(RuntimeError, "Missing Git receive rate"):
+            transfer.receive_stats(events, line.replace("25/25", "20/20"))
+        with self.assertRaisesRegex(RuntimeError, "Trace2"):
+            transfer.receive_stats([], line)
+
+
 class ReportTest(unittest.TestCase):
+    def test_backing_medians_exclude_depth_check_and_do_not_add_receive_time(self):
+        rows = []
+        for clone, mount, rate in [(5000, 2000, 3), (4000, 4000, 2), (8000, 1000, 1)]:
+            transfer_data = {
+                "git_mib_per_s": rate,
+                "total_bytes": 2**30,
+                "git_size": "1.00 GiB",
+                "receive_ms": 1000,
+                "main": "abc",
+            }
+            rows.append(
+                {
+                    "transfer": transfer_data,
+                    "fetch": clone,
+                    "checkout": mount,
+                    "total_ms": clone + mount,
+                    "bytes": 2**30,
+                }
+            )
+        result = report.render(
+            [
+                {
+                    "case": "eden-transfers",
+                    "revision": "def",
+                    "runs": rows,
+                    "depth_check": {"wall_ms": 55},
+                }
+            ]
+        )
+        self.assertIn("2.00 MiB/s", result)
+        self.assertIn("| Median | 5.00 s | 2.00 s | 8.00 s | 1.00 GiB |", result)
+
     def test_direct_jump_and_kernel_note(self):
         jump = [{"switch": 350, "read": 2}, {"switch": 100, "read": 1}]
         row = {
